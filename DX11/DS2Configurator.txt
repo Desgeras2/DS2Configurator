@@ -1,0 +1,18 @@
+Borderless = True
+Double Click Fix = True
+FOV = 1.536
+Distance = 1.8
+Height = 1.45
+Follow Rate = 0.150
+Camera Auto Rotation = False
+Cutscene Letterboxing = False
+
+# Default Settings
+# FOV = 0.768
+# Distance = 3.6
+# Height = 1.42
+# Follow Rate = 0.065
+# Camera Auto Rotation = True
+# Double Click Fix = False
+# Borderless = False
+# Cutscene Letterboxing = True

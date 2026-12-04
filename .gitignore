@@ -20,3 +20,8 @@ x86/
 # Runtime artifacts
 DS2Configurator.log
 DS2ConfigurableCamera.log
+
+# Game memory scans - never commit
+1st.txt
+2.txt
+diff.txt
