@@ -12,6 +12,8 @@
 //                                    waku_03       the strip help is written on
 //                                    message-sign  tabs, the glow of what is chosen
 //                                    cursor        the pointer
+//                /menu/01.febnd.dcx  10_bloodymail the bow's sight: a ring, and one
+//                                    stroke the game draws on all four diagonals
 //
 // What goes where is the game's own settings screen, l42_01_OptionSetting.flo in
 // /menu/42.febnd.dcx: menu.cpp draws the same pieces at the same places.
@@ -92,7 +94,7 @@ inline void Texel(const Sheet& s, int x, int y, BYTE* o) {                  // r
 // ---- pictures ----------------------------------------------------------------
 enum Id { kWindow, kSideRule, kFootRule, kPlate, kPlateMid, kBoxLine, kBoxSide, kArrow, kArrowGlow, kTrack, kFill, kGlow,
           kSlot, kSlotGlow, kStripEnd, kHelp, kHelpMid, kTitleIcon, kPointer, kCam, kBody, kHand, kHud, kKeys,
-          kBtnA, kBtnB, kBtnLB, kBtnRB, kBtnPad, kCount };
+          kBtnA, kBtnB, kBtnLB, kBtnRB, kBtnPad, kSight, kCount };
 struct Piece { int w = 0, h = 0; std::vector<BYTE> px; LoaderSprite sprite = 0; bool made = false; };
 
 // ---- letters -----------------------------------------------------------------
@@ -112,6 +114,27 @@ inline void Cut(Piece& p, const Sheet& s, int x0, int y0, int x1, int y1, int ho
         BYTE* const o = &p.px[((size_t)y * p.w + x) * 4];
         for (int n = 0; n < 3; ++n) o[n] = (BYTE)(c[n] * c[3] / 255);
         o[3] = how & ADD ? 0 : c[3];
+    }
+}
+
+// The bow's sight in one picture, `size` across: the ring and the four strokes
+// where 01_l01_18_bow_sights.flo has them, each dot the mean of 8 x 8 samples.
+inline void Sight(Piece& p, const Sheet& s, int size) {
+    p.w = p.h = size; p.px.assign((size_t)size * size * 4, 0); const float k = 146.0f / size;
+    for (int y = 0; y < size; ++y) for (int x = 0; x < size; ++x) {
+        float sum[4] = {};
+        for (int n = 0; n < 64; ++n) {
+            const float dx = (x + (n % 8 + 0.5f) / 8) * k - 73, dy = (y + (n / 8 + 0.5f) / 8) * k - 73; float best[4] = {};
+            auto take = [&](float u, float v, float u0, float v0, float u1, float v1) {
+                if (u < u0 || u >= u1 || v < v0 || v >= v1) return;
+                BYTE c[4]; Texel(s, (int)u, (int)v, c); if (c[3] > best[3]) for (int i = 0; i < 4; ++i) best[i] = i < 3 ? c[i] * c[3] / 255.0f : c[3];
+            };
+            take(389.5f + dx, 57.8f + dy, 329.8f, 0, 449.2f, 115.6f);
+            const float ax = fabsf(dx), ay = fabsf(dy), along = (ax + ay) * 0.7071f, across = (ax - ay) * 0.7071f;
+            take(369.5f + along - 19, 121.8f + across, 369.5f, 115.6f, 449.2f, 128);
+            for (int i = 0; i < 4; ++i) sum[i] += best[i];
+        }
+        for (int i = 0; i < 4; ++i) p.px[((size_t)y * size + x) * 4 + i] = (BYTE)(sum[i] / 64 + 0.5f);
     }
 }
 
@@ -166,6 +189,7 @@ inline void ReadInto(Set& r) {
     bool ok = arc.Open(GameDirectory(), "GameDataEbl", &why) &&
         sheet("/menu/40.febnd.dcx", "In-game_01", menu) && sheet("/menu/99.febnd.dcx", "waku_02", plates) &&
         sheet("/menu/99.febnd.dcx", "waku_03", strip) && sheet("/menu/99.febnd.dcx", "message-sign", signs) && sheet("/menu/99.febnd.dcx", "cursor", pointer);
+    Sheet sight; const bool haveSight = ok && sheet("/menu/01.febnd.dcx", "10_bloodymail", sight) && sight.w == 512 && sight.h == 128;
     // A few places that must be solid, or clear, where they were measured.
     auto a = [](const Sheet& s, int x, int y) { BYTE c[4]; Texel(s, x, y, c); return (int)c[3]; };
     const Sheet& btn = r.small_.sheet[0];
@@ -191,6 +215,7 @@ inline void ReadInto(Set& r) {
         BYTE* const o = &slot.px[(y * 77 + x) * 4]; for (int n = 0; n < 3; ++n) o[n] = (BYTE)(c[n] * c[3] / 255); o[3] = c[3];
     }
     Cut(p[kBtnA], btn, 84, 0, 110, 26); Cut(p[kBtnB], btn, 56, 0, 82, 26); Cut(p[kBtnRB], btn, 168, 0, 198, 26); Cut(p[kBtnLB], btn, 228, 0, 258, 26); Cut(p[kBtnPad], btn, 112, 0, 138, 26);
+    if (haveSight) Sight(p[kSight], sight, 72); else Log("menu: the bow's sight was not found - no reticle");
     r.ok = true;
 }
 inline volatile LONG g_ready = 0;
@@ -199,7 +224,7 @@ inline bool Ok() { return Mine().ok; }
 
 inline LoaderSprite Get(int id, decltype(&Loader_RegisterSprite) reg) {
     Set& s = Mine(); Piece& p = s.p[id];
-    if (!s.ok || !reg) return 0;
+    if (!s.ok || !reg || !p.w) return 0;
     if (!p.made) { p.made = true; p.sprite = reg(p.w, p.h, p.px.data()); std::vector<BYTE>().swap(p.px); }
     return p.sprite;
 }

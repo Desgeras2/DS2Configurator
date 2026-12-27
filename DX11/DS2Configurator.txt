@@ -3,6 +3,7 @@ Double Click Fix = True
 FOV = 1.536
 Distance = 1.8
 Height = 1.45
+Side Offset = 0
 Follow Rate = 0.150
 Camera Auto Rotation = False
 Cutscene Letterboxing = False
@@ -34,6 +35,10 @@ First Person Viewmodel FOV = -1
 First Person Hands Right = 0
 First Person Hands Up = 0
 First Person Hands Forward = 0
+
+# The bow's own sight in the middle of the screen, in first person. Size: 1 = the game's own.
+Reticle = False
+Reticle Size = 1
 
 # A weapon in each hand: distance between the hands (meters), and how far each weapon points outward (degrees).
 First Person Dual Wield Spacing = 0.58

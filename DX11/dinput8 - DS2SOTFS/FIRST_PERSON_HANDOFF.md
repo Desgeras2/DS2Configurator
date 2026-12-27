@@ -1,6 +1,27 @@
 # DS2 SOTFS first person - handoff (2026-09-25)
 
-## Update, December 27, 2026 (read this first; what follows below it is older)
+## Update, December 27, 2026, evening (read this first)
+Installed build B121E52A plus `DLLMods\Early\DS2ConfiguratorEarly.dll`. The build before it, 9F51972A, was played and
+liked. This one is tested outside the game only.
+
+- **Window and mouse** (`window.cpp`, offsets at its top): Borderless Window (hook 0xAE9560), Double Click Fix (0xB09BF3,
+  0xB09D84), and the game's DirectInput mouse and keyboard held at rest while the menu is open and until its last
+  button is up. `early\early.cpp` is its own small DLL: on a scaled screen the game must say it knows about scaling
+  before its first window, and the configurator is loaded on the first frame. Without it borderless is soft.
+- **Hooks** (`hook.h`): every new hook compares the game's bytes first and is taken out again on unload.
+- **Shots** (`firstperson.cpp`, 0x4402B0): in first person his own arrows, spells and throws leave toward what the
+  middle of the screen is on (the game's own camera ray, 0x43FA80). Arcs keep their lift. Enemies, second bursts and
+  third person are left alone. Reticle: the real bow sight, read from the game (`kSight` in `gameart.h`), off by default.
+- **Hands on things**: on ladders, in events (doors, chests, levers) and while appearing the body is drawn as animated
+  and the eyes follow his real head. A flag still set while he walks is ignored.
+- **Fists**: with nothing in a hand it is turned to point ahead. **Head**: shown whenever the view is not his eyes
+  (menus, character creator, other cameras). **Third person**: Horizontal Offset (`Side Offset`).
+- **Letterbox** (`hud.cpp`): Cutscene Letterboxing off moves the bars' picture (id 7 of 0x10B0068) off the screen.
+- **Text sharpness, not done**: FeFont_Big has the same letters 41 px high (Small 28), so it would be sharper, but the
+  game spaces text by each font's own pixel sizes; swapping needs the sizes scaled everywhere the font is used.
+- **Not known until it is played:** all of the above in the real game. Log lines: `window:`, `mouse:`, `letterbox:`,
+  `view:`, `hands on:`, `empty hands:` (with the shot counts). Turn on System, Debug Logging.
+## Update, December 27, 2026, earlier
 Branch `first-person`. Installed build 9F51972A (menu in the game's own art, dual wield stance, HUD page). The build
 before the restyle, F5180B5F, was played; everything since is tested outside the game only.
 

@@ -132,6 +132,13 @@ void SetViewmodel(float vertical, float right, float up, float ahead);
 // far each weapon is turned to its own side (degrees).
 void SetDualWield(float apart, float degrees);
 
+// Third person: the camera this far to the right, meters, whichever way he faces.
+void SetThirdPerson(float side);
+
+// Whether the middle of the view is where he would hit: first person, in play, and
+// not looking through the game's own sight.
+bool ShowReticle();
+
 // Drive the camera's Height from the head bone every frame, on the game
 // thread, so the view sits at his eyes and moves with the animation. `bias`
 // is added to the eye height in meters.

@@ -16,7 +16,16 @@
 // So each element is placed by that one matrix, set just before its update. The
 // layout gives some roots an offset of their own (the equipped items: 15, -5), so
 // ours is multiplied onto what the game had there, never onto our own result.
+//
+// The black bars of a cutscene are such a scene too, FeDemoTalk (its text is
+// another picture of it). The bars are the picture with id 7 under its root; that
+// one picture gets a table of its own, whose update draws it far off the screen
+// while the bars are switched off.
+//     picture + 0x28   the next one under the same root (root + 0x38: the first)
+//     picture + 0x48   its layout record, the id first
+//     table   + 0x168  update(picture, time, what changed, matrix)
 #include "hud.h"
+#include "hook.h"
 #include "settings.h"
 #include <cmath>
 #include <cstring>
@@ -26,6 +35,7 @@ namespace {
 
 typedef unsigned long long U64;
 const U64 CREATE = 0x505C50, UPDATE = 0xB508E0;
+const U64 PICTURE_TABLE = 0x11DE318; const int BARS_ID = 7, BARS = COUNT;
 const BYTE CREATE_IS[18] = { 0x48,0x89,0x5C,0x24,0x08, 0x57, 0x48,0x83,0xEC,0x30, 0x41,0x8B,0xC1, 0x44,0x8B,0x4C,0x24,0x68 };
 const BYTE UPDATE_IS[14] = { 0x48,0x83,0xEC,0x58, 0xF3,0x0F,0x58,0x49,0x3C, 0xF3,0x0F,0x10,0x41,0x38 };
 const U64 ROOT_TABLE = 0x11DE158;
@@ -38,22 +48,23 @@ const struct { U64 table; int element; } CLASSES[] = {
     { 0x10FACD8, EQUIPMENT },           // FeScenePanelLEquip
     { 0x10FAD70, SOULS },               // FeSceneSoul
     { 0x10B0C68, BOSS },                // FeSceneBossHpGuage, up to three
-    { 0x10FA810, BUILDUP } };           // FeSceneToleranceGuage: poison, bleed...
+    { 0x10FA810, BUILDUP },             // FeSceneToleranceGuage: poison, bleed...
+    { 0x10B0068, BARS } };              // FeDemoTalk
 
 const Element ELEMENTS[COUNT] = {
-    { "Health & Stamina", 120,  64,  470, 108,  125,  69, -1, -1, 0x11 },
-    { "Status Effects",   125, 112,  455, 168,  125,  69, -1, -1, 0x00 },     // under the bars: goes with them
-    { "Equipment",        110, 404,  346, 651,  110, 651, -1,  1, 0x21 },
-    { "Souls",           1015, 628, 1258, 672, 1258, 672,  1,  1, 0x00 },
-    { "Boss Health",      340, 596, 1068, 640,  704, 640,  0,  1, 0x00 },
-    { "Status Buildup",   537, 446,  714, 513,  625, 513,  0,  0, 0x00 } };
+    { "Health & Stamina",  90,  46,  404, 128,  125,  69, -1, -1, 0x11 },
+    { "Status Effects",   167,  84,  463, 146,  125,  69, -1, -1, 0x00 },     // under the bars: goes with them
+    { "Equipment",        106, 428,  352, 666,  110, 651, -1,  1, 0x21 },
+    { "Souls",            961, 631, 1191, 669, 1258, 672,  1,  1, 0x00 },
+    { "Boss Health",      344, 590, 1054, 644,  704, 640,  0,  1, 0x00 },
+    { "Status Buildup",   537, 447,  714, 513,  625, 513,  0,  0, 0x00 } };
 
 U64 g_exe = 0;
 void (*g_log)(const char*, ...) = nullptr;
 
 struct Seen { BYTE* owner; U64 table; int element; BYTE* root; float base[12], mine[12]; };
 Seen g_seen[24] = {};                   // only the game's own thread touches these
-volatile LONG g_found[COUNT] = {}, g_anchor[COUNT] = {}, g_writes = 0, g_updates = 0, g_faults = 0;
+volatile LONG g_found[COUNT + 1] = {}, g_anchor[COUNT + 1] = {}, g_writes = 0, g_updates = 0, g_faults = 0;
 
 typedef U64(*CreateFn)(BYTE*, void*, void*, unsigned, unsigned, int);
 typedef void(*UpdateFn)(BYTE*, float);
@@ -88,10 +99,34 @@ BYTE* RootOf(const Seen& s, BYTE* control) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
 }
 
+// ---- the bars ----
+typedef U64(*PictureFn)(BYTE*, float, int, float*);
+const int SLOTS = 96;
+void* g_barsTable[SLOTS + 1] = {};      // the class record in front of the table comes along
+PictureFn g_picture = nullptr;
+volatile LONG g_barsHidden = 0, g_barsShown = 0, g_barsFound = 0;
+U64 OnBars(BYTE* picture, float dt, int changed, float* matrix) {
+    static bool was = true; static BYTE* last = nullptr; const bool show = cutsceneLetterboxing;
+    if (show != was || picture != last) { was = show; last = picture; changed |= 7; }
+    if (show || !matrix) { InterlockedIncrement(&g_barsShown); return g_picture(picture, dt, changed, matrix); }
+    alignas(16) float m[16]; memcpy(m, matrix, 48); m[7] += 20000; InterlockedIncrement(&g_barsHidden);
+    return g_picture(picture, dt, changed, m);
+}
+void Bars(BYTE* root) {
+    void** const table = (void**)(g_exe + PICTURE_TABLE); int left = 64;
+    for (BYTE* p = *(BYTE**)(root + 0x38); p && left; p = *(BYTE**)(p + 0x28), --left) {
+        if (*(void***)p != table) continue;
+        const unsigned short* const record = *(const unsigned short**)(p + 0x48); if (!record || *record != BARS_ID) continue;
+        if (!g_barsTable[1]) { memcpy(g_barsTable, table - 1, sizeof g_barsTable); g_picture = (PictureFn)table[0x168 / 8]; g_barsTable[1 + 0x168 / 8] = (void*)&OnBars; }
+        *(void***)p = g_barsTable + 1; InterlockedIncrement(&g_barsFound);
+    }
+}
+
 void Move(BYTE* control) {
     for (Seen& s : g_seen) {
         if (!s.owner) continue;
         BYTE* const root = RootOf(s, control); if (!root) continue;
+        if (s.element == BARS) { Bars(root); return; }
         float* const m = (float*)(root + 0x50);
         if (root != s.root || memcmp(m, s.mine, 48)) { memcpy(s.base, m, 48); s.root = root; g_anchor[s.element] = root[0x31] | 0x100; }
         float k, x, y, to[12]; Placed(s.element, k, x, y);
@@ -112,23 +147,7 @@ void OnUpdate(BYTE* control, float dt) {
     g_update(control, dt);
 }
 
-// The first `n` bytes move into code of our own that carries on behind them; none
-// of them depends on where it stands (they are compared first).
-struct Patch { BYTE* at; int n; BYTE was[18]; } g_patch[2] = {};
-bool Write(BYTE* at, const void* what, int n) {
-    DWORD old; if (!VirtualProtect(at, n, PAGE_EXECUTE_READWRITE, &old)) return false;
-    memcpy(at, what, n); VirtualProtect(at, n, old, &old); FlushInstructionCache(GetCurrentProcess(), at, n); return true;
-}
-bool Hook(Patch& p, U64 at, const BYTE* is, int n, void* ours, BYTE* room, void** back) {
-    BYTE* const f = (BYTE*)(g_exe + at);
-    __try { if (memcmp(f, is, n)) return false; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-    const U64 rest = (U64)f + n, to = (U64)ours; const BYTE jump[6] = { 0xFF, 0x25, 0, 0, 0, 0 };
-    memcpy(room, f, n); memcpy(room + n, jump, 6); memcpy(room + n + 6, &rest, 8); *back = room;
-    BYTE over[18]; memset(over, 0x90, sizeof over); memcpy(over, jump, 6); memcpy(over + 6, &to, 8);
-    p.n = n; memcpy(p.was, f, n);
-    if (!Write(f, over, n)) return false;
-    p.at = f; return true;
-}
+Hooks::Patch g_patch[2] = {};
 } // namespace
 
 const Element& Get(int i) { return ELEMENTS[i]; }
@@ -153,19 +172,20 @@ void Box(int i, float W, float H, float b[4], float& ux, float& uy) {
 
 void Install(U64 exeBase, void (*log)(const char*, ...)) {
     g_exe = exeBase; g_log = log;
-    BYTE* const room = (BYTE*)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE); if (!room) return;
+    BYTE* const room = Hooks::Room(); if (!room) return;
     // The update hook does nothing until an element is known, so it goes first.
-    const bool ok = Hook(g_patch[0], UPDATE, UPDATE_IS, 14, (void*)&OnUpdate, room, (void**)&g_update) &&
-                    Hook(g_patch[1], CREATE, CREATE_IS, 18, (void*)&OnCreate, room + 64, (void**)&g_create);
+    const bool ok = Hooks::Put(g_patch[0], g_exe + UPDATE, UPDATE_IS, 14, (void*)&OnUpdate, room, (void**)&g_update) &&
+                    Hooks::Put(g_patch[1], g_exe + CREATE, CREATE_IS, 18, (void*)&OnCreate, room + 64, (void**)&g_create);
     if (!ok) Remove();
     if (g_log) g_log("hud: %s", ok ? "ready" : "this version of the game is not the one it was made for - the HUD stays as it is");
 }
-void Remove() { for (Patch& p : g_patch) if (p.at) { Write(p.at, p.was, p.n); p.at = nullptr; } }
+void Remove() { for (Hooks::Patch& p : g_patch) Hooks::Take(p); }
 
 void Poll() {
     static ULONGLONG at = 0; static LONG was[COUNT] = {}, wrote = 0; const ULONGLONG now = GetTickCount64();
     if (!g_log || now - at < 5000) return; at = now;
     for (int i = 0; i < COUNT; i++) if (g_anchor[i] && was[i] != g_anchor[i]) { was[i] = g_anchor[i]; g_log("hud: %s placed (made %ld times, anchor %02lX)", ELEMENTS[i].name, g_found[i], g_anchor[i] & 0xFF); }
+    static LONG bars = 0; if (bars != g_barsHidden + g_barsShown) { bars = g_barsHidden + g_barsShown; g_log("letterbox: found %ld times, hidden %ld updates, shown %ld", g_barsFound, g_barsHidden, g_barsShown); }
     if (g_writes != wrote) { wrote = g_writes; g_log("hud: scale %.2f, margin %.2f | %ld moves in %ld updates, %ld faults", hudScale, hudMargin, wrote, g_updates, g_faults); }
 }
 } // namespace Hud

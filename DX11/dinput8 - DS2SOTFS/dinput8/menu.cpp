@@ -15,9 +15,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include "firstperson.h"
 #include "gameart.h"
 #include "hud.h"
 #include "settings.h"
+#include "window.h"
 
 namespace {
 #define CALLS(X) X(DrawRect) X(DrawRectRounded) X(DrawRectRoundedOutline) X(DrawTextFont) X(TextWidthFont) X(TextHeightFont) X(GetMouse) X(MouseDown) \
@@ -134,7 +136,29 @@ bool Part(int id, float x0, float y0, float x1, float y1, float part) {
     if (to > X(x0)) pDrawSpriteUV(X(x0), Y(y0), to, Y(y1), u, v, u + (1 - 2 * u) * part, 1 - v, s, 0xFFFFFFFF);
     return true;
 }
-DWORD Pulse() { const float a = 0.82f + 0.18f * sinf(GetTickCount() * 0.005f); return Tint(a); }
+// The glow of the settings screen as its layout file animates it, 30 steps a
+// second: in over 6, then down to 77 of 255 over 27 and back up over 20, for as
+// long as it has the focus. Out over 4. A press sends a second one outward, 4%
+// larger and gone in 6. The page that is open keeps a steady 205.
+const float GLOW_OPEN = 205 / 255.0f;
+float Breath(DWORD since) {
+    const float t = (GetTickCount() - since) * 0.03f; if (t < 6) return t / 6;
+    const float u = fmodf(t - 6, 47); return (u < 27 ? 255 - 178 * u / 27 : 77 + 178 * (u - 27) / 20) / 255;
+}
+struct TabGlow { bool over; DWORD at, left, pressed; float from; } g_glow[8] = {};
+float GlowOf(TabGlow& g, bool over, bool open) {
+    const DWORD now = GetTickCount();
+    if (over && !g.over) g.at = now;
+    if (!over && g.over) { g.left = now; g.from = Breath(g.at); }
+    g.over = over; const float rest = open ? GLOW_OPEN : 0;
+    if (over) return max(rest, Breath(g.at));
+    const float out = g.left ? g.from * (1 - (now - g.left) * 0.03f / 4) : 0; return max(rest, out);
+}
+DWORD g_focusAt = 0;                    // when the glow last went somewhere else
+DWORD Pulse() { return Tint(Breath(g_focusAt)); }
+void PulseAt(int what) { static int was = -1; if (what != was) { was = what; g_focusAt = GetTickCount(); } }
+// A piece grown about its middle.
+void PutGrown(int id, float ax, float ay, float by, DWORD tint) { const gameart::Piece& p = gameart::Mine().p[id]; Put(id, ax - p.w * (by - 1) * 0.5f, ay - p.h * (by - 1) * 0.5f, false, tint, p.w * by, p.h * by); }
 
 bool Screen(float& W, float& H) {
     static HWND w = nullptr; DWORD pid = 0; const HWND f = GetForegroundWindow();
@@ -161,8 +185,17 @@ void ClaimAll() {
     pSetModHotkeys(all, n);
 }
 
-// The game's input is held until the key that closed the menu is up again: let
-// go at once, the game would read that Esc or B itself.
+// The pointer is the game's own picture. The loader is told so before it is asked
+// for the input and until well after it is given back: in between it would put the
+// Windows arrow there, and nobody would take that away again.
+int g_cursorFor = 0, g_holdFor = 0;     // frames left after closing
+void AfterClose() {
+    if (g_open || (!g_cursorFor && !g_holdFor) || g_blocked) { if (g_blocked && !g_open && g_cursorFor) SetCursor(nullptr); return; }
+    if (g_holdFor && !--g_holdFor) Window::HoldInput(false);
+    if (g_cursorFor) { SetCursor(nullptr); if (!--g_cursorFor) pSetOwnCursor(0); }
+}
+// The game's input is held until the key or button that closed the menu is up
+// again: let go at once, the game would read that Esc, B or click itself.
 void FinishClose() {
     if (g_blocked) {
         pPopInputBlock(); g_blocked = false;
@@ -175,14 +208,17 @@ void FinishClose() {
 void SetOpen(bool open) {
     if (open == g_open) return;
     g_open = open; g_layout = false; g_capture = nullptr; g_drag = g_edit = -1; g_moving = false;
-    if (open) { g_closing = false; g_frames = 0; if (!g_blocked) { pPushInputBlock(); g_blocked = true; } g_padBlocked = true; }
-    else { g_closing = true; pSetOwnCursor(0); }
+    if (open) {
+        g_closing = false; g_frames = 0; g_focusAt = GetTickCount(); Window::HoldInput(true); g_holdFor = 0;
+        if (gameart::Ok()) { pSetOwnCursor(1); g_cursorFor = 10; }
+        if (!g_blocked) { pPushInputBlock(); g_blocked = true; } g_padBlocked = true;
+    } else { g_closing = true; g_holdFor = 4; }
     Log("menu: %s", open ? "opened" : "closed");
 }
 
-const char* const kTabs[] = { "Camera", "First Person", "Viewmodel", "HUD", "Controls" };
+const char* const kTabs[] = { "Camera", "First Person", "Viewmodel", "HUD", "System" };
 const int TABS = 5;
-void ShowTab(int t) { if (t != g_tab) { g_tab = t; g_focus = 0; g_edit = g_drag = -1; } }
+void ShowTab(int t) { g_glow[t].pressed = GetTickCount(); if (t != g_tab) { g_tab = t; g_focus = 0; g_edit = g_drag = -1; } }
 
 // ---- a frame -----------------------------------------------------------------------
 void Arrange(float W, float H);
@@ -191,7 +227,8 @@ bool Begin() {
     static WORD padWas = 0; const WORD edge = pad.buttons & ~padWas;
     const bool sticks = (pad.buttons & 0xC0) == 0xC0 && (padWas & 0xC0) != 0xC0; padWas = pad.buttons;
     Claim(menuKey); Claim(firstPersonToggleKey);
-    if (g_closing && !pKeyDown(VK_ESCAPE) && !pKeyDown(menuKey) && !(pad.buttons & 0x20C0)) FinishClose();
+    if (g_closing && !pKeyDown(VK_ESCAPE) && !pKeyDown(menuKey) && !(pad.buttons & 0x20C0) && !pMouseDown(0) && !pMouseDown(1) && !pMouseDown(2)) FinishClose();
+    AfterClose();
     const bool busy = !g_open && !g_blocked && (pIsInputBlocked() || pIsLoaderUIOpen());
     if (!busy && !g_capture && (pKeyPressed(menuKey) || sticks)) { SetOpen(!g_open); g_padDriven = sticks; }
     MenuReadsKeys();
@@ -245,7 +282,7 @@ bool Begin() {
     g_lastCount = g_count;
     if (g_lastCount > 0) { if (in.up) g_focus = (g_focus + g_lastCount - 1) % g_lastCount; if (in.down) g_focus = (g_focus + 1) % g_lastCount; }
     if (in.next) ShowTab((g_tab + 1) % TABS); if (in.prev) ShowTab((g_tab + TABS - 1) % TABS);
-    g_count = 0; g_help = nullptr;
+    g_count = 0; g_help = nullptr; PulseAt(g_tab * 100 + g_focus);
 
     // the window
     const float w = WIN_W * g_s, ht = FULL_H * g_s;
@@ -262,7 +299,10 @@ bool Begin() {
         if (in.click && in.mx >= X(a) && in.mx < X(a + TAB_W) && in.my >= Y(0) && in.my < Y(86)) { ShowTab(t); in.click = false; }
         if (!Put(gameart::kSlot, a - 1, -1.2f)) SayMid(g_font, X(a + 37), Y(43), t == g_tab ? kText : kOff, kTabs[t]);
         else { const gameart::Piece& p = gameart::Mine().p[gameart::kCam + t]; Put(gameart::kCam + t, a + 37.5f - p.w * 0.5f, 42.5f - p.h * 0.5f); }
-        if (t == g_tab) Put(gameart::kSlotGlow, a - 3, -3.9f, false, Pulse());
+        const bool over = !g_padDriven && !g_moving && g_drag < 0 && !g_capture && in.mx >= X(a) && in.mx < X(a + TAB_W) && in.my >= Y(0) && in.my < Y(86);
+        const float glow = GlowOf(g_glow[t], over, t == g_tab); if (glow > 0.004f) Put(gameart::kSlotGlow, a - 3, -3.9f, false, Tint(glow));
+        const float burst = g_glow[t].pressed ? (GetTickCount() - g_glow[t].pressed) * 0.03f / 6 : 1;
+        if (burst < 1) PutGrown(gameart::kSlotGlow, a - 3, -3.9f, 1 + 0.04f * burst, Tint(1 - burst));
     }
     Put(gameart::kStripEnd, TAB_X - 17, -1.5f, true); Put(gameart::kStripEnd, TAB_X + TAB_W * TABS - 3.5f, -1.5f);
     if (g_padDriven) { Put(gameart::kBtnLB, TAB_X - 52, 30); Put(gameart::kBtnRB, TAB_X + TAB_W * TABS + 22, 30); }
@@ -363,7 +403,7 @@ void Strip(const char* help) {
 }
 void Pointer() {
     if (!gameart::Ok()) return;
-    pSetOwnCursor(1);
+    pSetOwnCursor(1); g_cursorFor = 10;
     if (!g_padDriven && !pIsLoaderUIOpen()) { const float z = floorf(32 * max(1.0f, g_s / 1.5f)); Art(gameart::kPointer, in.mx, in.my, in.mx + z, in.my + z); }
 }
 void End() {
@@ -402,7 +442,7 @@ void Arrange(float W, float H) {
         if (dx || dy) MoveElement(pick, dx, dy, W, H);
         if (pKeyPressed(VK_DELETE)) { hudX[pick] = hudY[pick] = 0; SettingChanged(kHudKeys[pick].x); SettingChanged(kHudKeys[pick].y); }
     }
-    const float t = max(2.0f, floorf(3 * g_s));
+    PulseAt(1000 + pick); const float t = max(2.0f, floorf(3 * g_s));
     for (int n = 1; n <= Hud::COUNT; ++n) {                              // the chosen one last, over the others
         const int i = (pick + n) % Hud::COUNT; float q[4]; Hud::Box(i, W, H, q, ux, uy); for (float& v : q) v = floorf(v + 0.5f);
         Rect(q[0], q[1], q[2], q[3], i == pick ? 0x28000000 : 0x58000000);
@@ -437,15 +477,16 @@ bool Degrees(const char* label, Knob k, int lo, int hi, const char* help) {
 void Set(Knob k, float v) { *k.v = v; SettingChanged(k.key); }
 
 void CameraPage() {
-    Degrees("Field of View", { &customFOV, "FOV" }, 30, 130, "Third-person field of view.");
+    Degrees("Third-Person FOV", { &customFOV, "FOV" }, 30, 130, "Field of view in third person.");
     Steps("Camera Distance", { &cameraDistance, "Distance" }, 100, 50, 1000, 10, " m", "Distance between the camera and your character.", 100);
     Steps("Camera Height", { &customHeight, "Height" }, 100, 0, 300, 5, " m", "Height of the camera above the ground.", 100);
+    Steps("Horizontal Offset", { &cameraSide, "Side Offset" }, 100, -100, 100, 5, " cm", "Moves the camera left or right, over the shoulder.");
     Steps("Camera Follow Speed", { &followRate, "Follow Rate" }, 1000, 5, 1000, 5, "", "How quickly the camera follows your character.");
     bool turns = !disableAutoRotation;
     if (Toggle("Auto-Rotate Camera", &turns, "Automatically rotates the camera behind your character.")) { disableAutoRotation = !turns; SettingChanged("Camera Auto Rotation"); }
     if (Toggle("Cutscene Letterboxing", &cutsceneLetterboxing, "Shows black bars during cutscenes.")) SettingChanged("Cutscene Letterboxing");
     if (Button("Restore Defaults", "Restore", "Restores the original game camera.")) {
-        Set({ &customFOV, "FOV" }, 0.768f); Set({ &cameraDistance, "Distance" }, 3.6f); Set({ &customHeight, "Height" }, 1.42f); Set({ &followRate, "Follow Rate" }, 0.065f);
+        Set({ &customFOV, "FOV" }, 0.768f); Set({ &cameraDistance, "Distance" }, 3.6f); Set({ &customHeight, "Height" }, 1.42f); Set({ &cameraSide, "Side Offset" }, 0); Set({ &followRate, "Follow Rate" }, 0.065f);
         disableAutoRotation = false; SettingChanged("Camera Auto Rotation"); cutsceneLetterboxing = true; SettingChanged("Cutscene Letterboxing");
     }
 }
@@ -453,13 +494,16 @@ void FirstPersonPage() {
     static char help[96]; snprintf(help, sizeof help, "Enables first-person view. Shortcut: %s.", KeyName(firstPersonToggleKey).c_str());
     if (Toggle("First-Person View", &firstPersonActive, help)) { firstPersonView = firstPersonActive; SettingChanged("First Person View"); }
     float same = customFOV, *fov = firstPersonFOV > 0 ? &firstPersonFOV : &same; int n = Deg(*fov);
-    if (Slider("Field of View", &n, 40, 130, 1, "\x7F", "First-person field of view.")) { firstPersonFOV = n * RAD; SettingChanged("First Person FOV"); }
+    if (Slider("First-Person FOV", &n, 40, 130, 1, "\x7F", "Field of view in first person.")) { firstPersonFOV = n * RAD; SettingChanged("First Person FOV"); }
     Steps("Head Bob", { &firstPersonHeadBob, "First Person Head Bob" }, 100, 0, 100, 5, "%", "Intensity of head movement while walking and running.");
     Steps("Camera Smoothing", { &firstPersonSmoothing, "First Person Smoothing" }, 100, 0, 300, 10, "%", "Smooths the camera on stairs and uneven ground.");
     Steps("Look-Down Offset", { &firstPersonLookDownLean, "First Person Look Down Lean" }, 100, 0, 40, 1, " cm", "Moves the camera forward when looking down.");
+    if (Toggle("Reticle", &reticle, "Shows the bow sight at the center of the screen.")) SettingChanged("Reticle");
+    Steps("Reticle Size", { &reticleSize, "Reticle Size" }, 100, 50, 300, 10, "%", "Size of the reticle.");
     if (Button("Restore Defaults", "Restore", "Restores the default first-person settings.")) {
         Set({ &firstPersonFOV, "First Person FOV" }, 1.536f); Set({ &firstPersonHeadBob, "First Person Head Bob" }, 0.25f);
         Set({ &firstPersonSmoothing, "First Person Smoothing" }, 1.0f); Set({ &firstPersonLookDownLean, "First Person Look Down Lean" }, 0.14f);
+        reticle = false; SettingChanged("Reticle"); Set({ &reticleSize, "Reticle Size" }, 1.0f);
     }
 }
 void ViewmodelPage() {
@@ -489,11 +533,21 @@ void HudPage() {
         for (int i = 0; i < Hud::COUNT; ++i) { Set({ &hudX[i], kHudKeys[i].x }, 0); Set({ &hudY[i], kHudKeys[i].y }, 0); }
     }
 }
-void ControlsPage() {
+void SystemPage() {
     KeyRow("Toggle First Person", &firstPersonToggleKey, "First Person Key", "Switches between first-person and third-person view.");
     KeyRow("Open Configurator", &menuKey, "Menu Key", "Opens this menu. On a controller, press both sticks.");
+    if (Toggle("Borderless Window", &borderlessWindow, "Fills the screen without exclusive fullscreen. Restart the game after turning it on.")) SettingChanged("Borderless");
+    if (Toggle("Double Click Fix", &doubleClickFix, "Registers every click when you attack quickly.")) SettingChanged("Double Click Fix");
     bool log = enableLog && firstPersonProbe;
     if (Toggle("Debug Logging", &log, "Writes a log file for troubleshooting.")) { enableLog = firstPersonProbe = log; SettingChanged("Log"); SettingChanged("First Person Probe"); }
+}
+
+// The bow's own sight in the middle of the screen, where arrows and spells go.
+void Reticle() {
+    if (!reticle || g_open || !gameart::g_ready || !gameart::Ok() || !FirstPerson::ShowReticle() || pIsLoaderUIOpen()) return;
+    float W, H; if (!Screen(W, H)) return;
+    const float s = floorf(44 * H / 720 * max(0.25f, min(4.0f, reticleSize)) * 0.5f + 0.5f), x = floorf(W * 0.5f), y = floorf(H * 0.5f);
+    Art(gameart::kSight, x - s, y - s, x + s, y + s, Tint(0.9f));
 }
 } // namespace
 
@@ -504,9 +558,9 @@ extern "C" __declspec(dllexport) void LoaderMod_Init(void*) {
 }
 extern "C" __declspec(dllexport) void LoaderMod_OnDrawUI(void) {
     if (!g_ok) return;
-    gameart::Pump(pRegisterSprite);
+    gameart::Pump(pRegisterSprite); Reticle();
     if (!Begin()) return;
-    if (g_tab == 0) CameraPage(); else if (g_tab == 1) FirstPersonPage(); else if (g_tab == 2) ViewmodelPage(); else if (g_tab == 3) HudPage(); else ControlsPage();
+    if (g_tab == 0) CameraPage(); else if (g_tab == 1) FirstPersonPage(); else if (g_tab == 2) ViewmodelPage(); else if (g_tab == 3) HudPage(); else SystemPage();
     End();
 }
-extern "C" __declspec(dllexport) void LoaderMod_Shutdown(void) { if (g_ok && g_blocked) { SetOpen(false); FinishClose(); } }
+extern "C" __declspec(dllexport) void LoaderMod_Shutdown(void) { if (g_ok && g_blocked) { SetOpen(false); FinishClose(); pSetOwnCursor(0); Window::HoldInput(false); } }

@@ -2,11 +2,13 @@
 #include "firstperson.h"
 #include "hud.h"
 #include "settings.h"
+#include "window.h"
 DWORD64 AOBScan(DWORD64,DWORD64,const BYTE*,const BYTE*,size_t);
 DWORD64 ResolveRIP(DWORD64,int,int);
 bool IsValidPointer(void*,size_t);
 bool WriteProtectedMemory(void*,const void*,size_t);
-void HideLetterbox(DWORD64 lbPtrAddr);
+void ShowLetterbox(DWORD64 lbPtrAddr, bool show);
+bool SetFloat(void* at, float v);
 #include <fstream>
 #include <string>
 #include <stdarg.h>
@@ -70,10 +72,8 @@ static void OpenLog() {
     }
 }
 
-#define FOV_OFFSET 0xD34
-#define CAMERA_DISTANCE_OFFSET_RELATIVE_TO_FOV 0x14
-#define CAMERA_HEIGHT_OFFSET_RELATIVE_TO_FOV 0xC
-#define CAMERA_FOLLOW_RATE_OFFSET_RELATIVE_TO_FOV 0x28
+// The game's camera settings, from the start of its camera object.
+static const int CAM_FOV = 0xD34, CAM_HEIGHT = 0xD40, CAM_DISTANCE = 0xD48, CAM_FOLLOW = 0xD5C;
 
 // NOP1: movss [rbx+6D0h],xmm0  (auto-rotation write 1)
 // Pattern: E8 ?? ?? ?? ?? F3 0F 11 83 D0 06 00 00 — hit+5 = target
@@ -117,6 +117,11 @@ float customFOV       = 1.22f;
 float firstPersonFOV  = -1.0f;
 float cameraDistance  = 3.0f;
 float customHeight    = 1.52f;
+float cameraSide      = 0.0f;                   // over the shoulder: right of him, meters
+bool  borderlessWindow = false;
+bool  doubleClickFix   = false;
+bool  reticle          = false;
+float reticleSize      = 1.0f;
 float followRate      = 0.150f;
 bool disableAutoRotation = false;
 bool cutsceneLetterboxing = true;
@@ -242,13 +247,6 @@ int   menuKey = VK_OEM_3;                       // ` on a US keyboard
 // The camera's forward basis vector: x at +0x510, z at +0x518.
 #define CAMERA_BASIS_OFFSET 0x510
 
-/*moved*/
-
-// Resolve a RIP-relative MOV instruction: addr points to the opcode byte (e.g. 48 8B 05),
-// instrLen is the full instruction length (7 for 48 8B 05 xx xx xx xx),
-// dispOffset is the byte offset of the 4-byte displacement within the instruction.
-/*moved*/
-
 // --- keys by name --------------------------------------------------------------
 static const struct { int vk; const char* name; } KEY_NAMES[] = {
     { VK_OEM_3, "`" }, { VK_OEM_MINUS, "-" }, { VK_OEM_PLUS, "=" }, { VK_OEM_4, "[" }, { VK_OEM_6, "]" }, { VK_OEM_5, "\\" },
@@ -292,14 +290,17 @@ static ULONGLONG g_changedAt = 0;
 static volatile LONGLONG g_menuReads = 0;
 void MenuReadsKeys() { InterlockedExchange64(&g_menuReads, (LONGLONG)GetTickCount64()); }
 
-static const struct { const char* key; float* number; bool* flag; bool flipped; int* vk; } SAVED[] = {
-    { "FOV", &customFOV }, { "First Person FOV", &firstPersonFOV }, { "Distance", &cameraDistance }, { "Height", &customHeight }, { "Follow Rate", &followRate },
+// Every key of the file. `flipped`: the file says the opposite of the variable.
+static const struct { const char* key; float* number; bool* flag; bool flipped; int* vk; int* whole; } SAVED[] = {
+    { "Borderless", nullptr, &borderlessWindow }, { "Double Click Fix", nullptr, &doubleClickFix },
+    { "FOV", &customFOV }, { "First Person FOV", &firstPersonFOV }, { "Distance", &cameraDistance }, { "Height", &customHeight }, { "Side Offset", &cameraSide }, { "Follow Rate", &followRate },
     { "Camera Auto Rotation", nullptr, &disableAutoRotation, true }, { "Cutscene Letterboxing", nullptr, &cutsceneLetterboxing },
     { "First Person View", nullptr, &firstPersonView }, { "Log", nullptr, &enableLog }, { "First Person Probe", nullptr, &firstPersonProbe },
     { "First Person Arm Follow", &firstPersonArmFollow }, { "First Person Look Down Lean", &firstPersonLookDownLean }, { "First Person Wrist Bend", &firstPersonWristBend },
     { "First Person Head Bob", &firstPersonHeadBob }, { "First Person Sway", &firstPersonSway }, { "First Person Smoothing", &firstPersonSmoothing },
     { "First Person Viewmodel FOV", &viewmodelFOV }, { "First Person Hands Right", &viewmodelRight }, { "First Person Hands Up", &viewmodelUp }, { "First Person Hands Forward", &viewmodelForward },
     { "First Person Dual Wield Spacing", &dualWieldSpacing }, { "First Person Dual Wield Angle", &dualWieldAngle },
+    { "Reticle", nullptr, &reticle }, { "Reticle Size", &reticleSize },
     { "HUD Scale", &hudScale }, { "HUD Edge Margin", &hudMargin },
     { "HUD Health X", &hudX[0] }, { "HUD Health Y", &hudY[0] },
     { "HUD Status Effects X", &hudX[1] }, { "HUD Status Effects Y", &hudY[1] },
@@ -307,7 +308,15 @@ static const struct { const char* key; float* number; bool* flag; bool flipped; 
     { "HUD Souls X", &hudX[3] }, { "HUD Souls Y", &hudY[3] },
     { "HUD Boss Health X", &hudX[4] }, { "HUD Boss Health Y", &hudY[4] },
     { "HUD Status Buildup X", &hudX[5] }, { "HUD Status Buildup Y", &hudY[5] },
-    { "First Person Key", nullptr, nullptr, false, &firstPersonToggleKey }, { "Menu Key", nullptr, nullptr, false, &menuKey } };
+    { "First Person Key", nullptr, nullptr, false, &firstPersonToggleKey }, { "Menu Key", nullptr, nullptr, false, &menuKey },
+    // from here on in the file only
+    { "First Person Facing", nullptr, &firstPersonFacing }, { "First Person Strafe", nullptr, &firstPersonStrafe }, { "First Person Head Camera", nullptr, &firstPersonHeadCamera },
+    { "First Person Hide Head", nullptr, &firstPersonHideHead }, { "First Person Turn With View", nullptr, &firstPersonLateFix },
+    { "First Person Facing Offset", &firstPersonOffset }, { "First Person Request Offset", &firstPersonRequestOffset },
+    { "First Person Distance", &firstPersonDistance }, { "First Person Height", &firstPersonHeight }, { "First Person Eye Bias", &firstPersonEyeBias },
+    { "First Person Eye Push", &firstPersonEyePush }, { "First Person Follow Rate", &firstPersonFollowRate }, { "First Person Action Gap", &firstPersonActionGap },
+    { "First Person Arm Raise", &firstPersonArmRaise }, { "First Person Arm Forward", &firstPersonArmForward }, { "First Person Hand Drop", &firstPersonHandDrop },
+    { "First Person Hide Parts", nullptr, nullptr, false, nullptr, &firstPersonHideParts }, { "First Person Action Hold", nullptr, nullptr, false, nullptr, &firstPersonActionHold } };
 
 void SettingChanged(const char* key) {
     EnterCriticalSection(&g_saveLock);
@@ -318,6 +327,7 @@ void SettingChanged(const char* key) {
     LeaveCriticalSection(&g_saveLock);
 }
 
+static std::string ConfigPath();
 static std::string Trimmed(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r"), b = s.find_last_not_of(" \t\r");
     return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
@@ -331,7 +341,7 @@ static void SaveChanged(bool now) {
     if (!g_changed.empty() && (now || GetTickCount64() - g_changedAt > 400)) keys.swap(g_changed);
     LeaveCriticalSection(&g_saveLock);
     if (keys.empty()) return;
-    const std::string path = ModDirectory() + "DS2Configurator.txt", fresh = path + ".new";
+    const std::string path = ConfigPath(), fresh = path + ".new";
     std::vector<std::string> lines;
     { std::ifstream f(path); std::string l; while (std::getline(f, l)) { if (!l.empty() && l.back() == '\r') l.pop_back(); lines.push_back(l); } }
     size_t end = lines.size();                  // new keys go above the notes the file ends with
@@ -341,6 +351,7 @@ static void SaveChanged(bool now) {
         char v[32];
         if (s.number) sprintf(v, "%.4g", *s.number);
         else if (s.flag) strcpy(v, *s.flag != s.flipped ? "True" : "False");
+        else if (s.whole) sprintf(v, "%d", *s.whole);
         else strcpy(v, KeyName(*s.vk).c_str());
         const std::string line = key + " = " + v;
         bool put = false;
@@ -358,92 +369,38 @@ static void SaveChanged(bool now) {
     if (good) { WIN32_FILE_ATTRIBUTE_DATA d; if (GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &d)) lastConfigWrite = d.ftLastWriteTime; }
 }
 
+static std::string ConfigPath() { return ModDirectory() + "DS2Configurator.txt"; }
+
 bool HasConfigChanged() {
-    WIN32_FILE_ATTRIBUTE_DATA fileData;
-    char dllPath[MAX_PATH];
-    GetModuleFileNameA(GetModuleHandleA("DS2Configurator.dll"), dllPath, MAX_PATH);
-    std::string path = dllPath;
-    size_t last_slash = path.find_last_of("\\");
-    if (last_slash != std::string::npos) path = path.substr(0, last_slash + 1);
-    if (GetFileAttributesExA((path + "DS2Configurator.txt").c_str(), GetFileExInfoStandard, &fileData)) {
-        if (CompareFileTime(&fileData.ftLastWriteTime, &lastConfigWrite) != 0) {
-            lastConfigWrite = fileData.ftLastWriteTime;
-            return true;
-        }
-    }
-    return false;
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExA(ConfigPath().c_str(), GetFileExInfoStandard, &d) || CompareFileTime(&d.ftLastWriteTime, &lastConfigWrite) == 0) return false;
+    lastConfigWrite = d.ftLastWriteTime;
+    return true;
 }
 
+// A key the file does not have keeps its value; so does one that makes no sense.
 void LoadConfig() {
-    char dllPath[MAX_PATH];
-    GetModuleFileNameA(GetModuleHandleA("DS2Configurator.dll"), dllPath, MAX_PATH);
-    std::string path = dllPath;
-    size_t last_slash = path.find_last_of("\\");
-    if (last_slash != std::string::npos) path = path.substr(0, last_slash + 1);
-    std::ifstream config(path + "DS2Configurator.txt");
-    if (!config.is_open()) return;
+    std::ifstream config(ConfigPath());
     std::string line;
     while (std::getline(config, line)) {
-        if (!line.empty() && line[0] == '#') continue;
-        size_t equalPos = line.find('=');
-        if (equalPos == std::string::npos) continue;
-        std::string keyStr = line.substr(0, equalPos);
-        keyStr.erase(0, keyStr.find_first_not_of(" \t"));
-        keyStr.erase(keyStr.find_last_not_of(" \t") + 1);
-        std::string valueStr = line.substr(equalPos + 1);
-        valueStr.erase(0, valueStr.find_first_not_of(" \t"));
-        valueStr.erase(valueStr.find_last_not_of(" \t") + 1);
-        if (keyStr.compare(0, 4, "HUD ") == 0) { for (const auto& s : SAVED) if (keyStr == s.key) try { *s.number = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "FOV")                   { try { customFOV      = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person FOV")      { try { firstPersonFOV = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "Distance")              { try { cameraDistance = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "Height")                { try { customHeight   = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "Follow Rate")           { try { followRate     = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "Camera Auto Rotation")  { disableAutoRotation  = (valueStr == "False" || valueStr == "false"); }
-        else if (keyStr == "Cutscene Letterboxing") { cutsceneLetterboxing = !(valueStr == "False" || valueStr == "false"); }
-        else if (keyStr == "First Person Facing")   { firstPersonFacing = (valueStr == "True" || valueStr == "true"); }
-        else if (keyStr == "First Person Probe")    { firstPersonProbe  = (valueStr == "True" || valueStr == "true"); }
-        else if (keyStr == "Log")                   { enableLog = (valueStr == "True" || valueStr == "true"); }
-        else if (keyStr == "First Person Facing Offset") { try { firstPersonOffset = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Request Offset") { try { firstPersonRequestOffset = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Strafe")    { firstPersonStrafe = !(valueStr == "False" || valueStr == "false"); }
-        else if (keyStr == "First Person View")      { firstPersonView = (valueStr == "True" || valueStr == "true"); }
-        else if (keyStr == "First Person Distance")  { try { firstPersonDistance = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Height")    { try { firstPersonHeight = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Hide Head") { firstPersonHideHead = !(valueStr == "False" || valueStr == "false"); }
-        else if (keyStr == "First Person Hide Parts") { try { firstPersonHideParts = (int)std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Head Camera") { firstPersonHeadCamera = !(valueStr == "False" || valueStr == "false"); }
-        else if (keyStr == "First Person Eye Bias")  { try { firstPersonEyeBias = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Follow Rate") { try { firstPersonFollowRate = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Arm Raise")   { try { firstPersonArmRaise = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Arm Forward") { try { firstPersonArmForward = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Arm Follow")  { try { firstPersonArmFollow = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Look Down Lean") { try { firstPersonLookDownLean = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Hand Drop")  { try { firstPersonHandDrop = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Wrist Bend") { try { firstPersonWristBend = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Head Bob")   { try { firstPersonHeadBob = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Sway")       { try { firstPersonSway = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Smoothing")  { try { firstPersonSmoothing = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Turn With View") { firstPersonLateFix = !(valueStr == "False" || valueStr == "false"); }
-        else if (keyStr == "First Person Viewmodel FOV") { try { viewmodelFOV = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Hands Right")   { try { viewmodelRight = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Hands Up")      { try { viewmodelUp = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Hands Forward") { try { viewmodelForward = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Dual Wield Spacing") { try { dualWieldSpacing = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Dual Wield Angle")   { try { dualWieldAngle = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Key") { int vk = KeyFromName(valueStr); if (vk) firstPersonToggleKey = vk; }
-        else if (keyStr == "Menu Key")         { int vk = KeyFromName(valueStr); if (vk) menuKey = vk; }
-        else if (keyStr == "First Person Eye Push")  { try { firstPersonEyePush = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Action Gap")  { try { firstPersonActionGap = std::stof(valueStr); } catch (...) {} }
-        else if (keyStr == "First Person Action Hold") { try { firstPersonActionHold = (int)std::stof(valueStr); } catch (...) {} }
+        const size_t eq = line.find('=');
+        if (line.empty() || line[0] == '#' || eq == std::string::npos) continue;
+        const std::string key = Trimmed(line.substr(0, eq)), value = Trimmed(line.substr(eq + 1));
+        for (const auto& s : SAVED) {
+            if (key != s.key) continue;
+            if (s.flag) {
+                const bool yes = !_stricmp(value.c_str(), "True"), no = !_stricmp(value.c_str(), "False");
+                if (yes || no) *s.flag = yes != s.flipped;
+            } else if (s.vk) {
+                const int vk = KeyFromName(value); if (vk) *s.vk = vk;
+            } else {
+                char* end = nullptr; const float v = strtof(value.c_str(), &end);
+                if (end == value.c_str() || !isfinite(v)) continue;
+                if (s.number) *s.number = v; else *s.whole = (int)v;
+            }
+        }
     }
-    config.close();
 }
-
-/*moved*/
-
-/*moved*/
-
 
 void FindAddresses() {
     DWORD64 scanStart = baseAddress + 0x400000;
@@ -502,13 +459,9 @@ void UpdateCamera() {
     DWORD64* nextPtr = (DWORD64*)(*basePtr + 0x58);
     if (!IsValidPointer(nextPtr, sizeof(DWORD64)) || !*nextPtr) return;
 
-    float* fovPtr = (float*)(*nextPtr + FOV_OFFSET);
-    if (IsValidPointer(fovPtr, sizeof(float)))
-    {
-        float useFOV = (firstPersonActive && firstPersonFOV > 0.0f) ? firstPersonFOV : customFOV;
-        WriteProtectedMemory(fovPtr, &useFOV, sizeof(float));
-        FirstPerson::SetFieldOfView(useFOV);
-    }
+    BYTE* const cam = (BYTE*)*nextPtr;
+    const float useFOV = (firstPersonActive && firstPersonFOV > 0.0f) ? firstPersonFOV : customFOV;
+    if (SetFloat(cam + CAM_FOV, useFOV)) FirstPerson::SetFieldOfView(useFOV);
     // FIRST PERSON is these two numbers, not a camera mode.
     //
     // The mod already owns the camera: distance at cam+0xD48 and height at
@@ -542,21 +495,11 @@ void UpdateCamera() {
         // view, so the floor is the smallest value that still drives it.
         if (useDistance < 0.01f) useDistance = 0.01f;
     }
-    float useHeight   = firstPersonActive ? firstPersonHeight   : customHeight;
-
-    float* distancePtr = (float*)(*nextPtr + FOV_OFFSET + CAMERA_DISTANCE_OFFSET_RELATIVE_TO_FOV);
-    if (IsValidPointer(distancePtr, sizeof(float)))
-        WriteProtectedMemory(distancePtr, &useDistance, sizeof(float));
-    float* heightPtr = (float*)(*nextPtr + FOV_OFFSET + CAMERA_HEIGHT_OFFSET_RELATIVE_TO_FOV);
-    if (IsValidPointer(heightPtr, sizeof(float)))
-        WriteProtectedMemory(heightPtr, &useHeight, sizeof(float));
-    // In first person the camera must not lag the character at all, so the
-    // follow rate is pinned to 1 - anything less leaves the view swimming
-    // behind the head.
-    float useFollow = firstPersonActive ? firstPersonFollowRate : followRate;
-    float* followRatePtr = (float*)(*nextPtr + FOV_OFFSET + CAMERA_FOLLOW_RATE_OFFSET_RELATIVE_TO_FOV);
-    if (IsValidPointer(followRatePtr, sizeof(float)))
-        WriteProtectedMemory(followRatePtr, &useFollow, sizeof(float));
+    // In first person the camera must not lag the character at all, so the follow
+    // rate is pinned to 1 - anything less leaves the view swimming behind the head.
+    SetFloat(cam + CAM_DISTANCE, useDistance);
+    SetFloat(cam + CAM_HEIGHT, firstPersonActive ? firstPersonHeight : customHeight);
+    SetFloat(cam + CAM_FOLLOW, firstPersonActive ? firstPersonFollowRate : followRate);
 
     // The camera's heading, taken from its ROTATION MATRIX.
     //
@@ -588,9 +531,30 @@ void UpdateCamera() {
     // a few hundred reads.
     FirstPerson::OfferCameraObject((void*)*nextPtr);
 
-    if (!cutsceneLetterboxing && lbPtrAddr) {
-        HideLetterbox(lbPtrAddr);
-    }
+    if (lbPtrAddr) ShowLetterbox(lbPtrAddr, cutsceneLetterboxing);
+}
+
+// Everything the settings say, handed to first person. Cheap, and done every tick:
+// the menu, the file and the toggle key all change the same variables.
+static void ApplyFirstPerson() {
+    using namespace FirstPerson;
+    const bool on = firstPersonActive;
+    SetHeadCamera(on && firstPersonHeadCamera, firstPersonEyeBias);
+    SetEnabled(firstPersonFacing && on);
+    SetFacingOffset(firstPersonOffset);
+    SetRequestOffset(firstPersonRequestOffset);
+    SetStrafe(on);
+    SetEyePush(on ? firstPersonEyePush : 0.0f);
+    SetHideParts(firstPersonHideParts);
+    SetHideHead(on && firstPersonHideHead);
+    SetActionYield(firstPersonActionGap, firstPersonActionHold);
+    SetArms(firstPersonArmRaise, firstPersonArmForward, firstPersonArmFollow, firstPersonLookDownLean);
+    SetHands(firstPersonHandDrop, firstPersonWristBend);
+    SetDualWield(dualWieldSpacing, dualWieldAngle);
+    SetViewmodel(viewmodelFOV, viewmodelRight, viewmodelUp, viewmodelForward);
+    SetFeel(firstPersonHeadBob, firstPersonSway, firstPersonSmoothing, firstPersonLateFix);
+    SetThirdPerson(on ? 0.0f : cameraSide);
+    SetProbe(firstPersonProbe, firstPersonProbeMs);
 }
 
 DWORD WINAPI MonitorThreadProc(LPVOID lpParam) {
@@ -610,20 +574,9 @@ DWORD WINAPI MonitorThreadProc(LPVOID lpParam) {
 
     Hud::Install(baseAddress, &Log);
     FirstPerson::Init(baseAddress, &Log);
-    FirstPerson::SetFacingOffset(firstPersonOffset);
-    FirstPerson::SetRequestOffset(firstPersonRequestOffset);
-    FirstPerson::SetStrafe(firstPersonActive);
-    FirstPerson::SetEyePush(firstPersonActive ? firstPersonEyePush : 0.0f);
-    FirstPerson::SetHideParts(firstPersonHideParts);
-    FirstPerson::SetHideHead(firstPersonActive && firstPersonHideHead);
-    FirstPerson::SetActionYield(firstPersonActionGap, firstPersonActionHold);
-    FirstPerson::SetProbe(firstPersonProbe, firstPersonProbeMs);
+    Window::Install(baseAddress, &Log);
     firstPersonActive = firstPersonView;
-    FirstPerson::SetEnabled(firstPersonFacing && firstPersonActive);
-    FirstPerson::SetHeadCamera(firstPersonActive && firstPersonHeadCamera, firstPersonEyeBias);
-
-    bool lastFacing = firstPersonFacing;
-    bool lastProbe  = firstPersonProbe;
+    ApplyFirstPerson();
     while (threadRunning) {
         // The V key toggles first person. Edge triggered - the key has to be
         // released and pressed again - so holding it does not flicker the
@@ -654,35 +607,12 @@ DWORD WINAPI MonitorThreadProc(LPVOID lpParam) {
         }
         // Before UpdateCamera, so a V press hands Height back in the same tick.
         FirstPerson::SetHeadCamera(firstPersonActive && firstPersonHeadCamera, firstPersonEyeBias);
-        UpdateCamera();
-        // The config is re-read inside UpdateCamera; act on any change here.
-        FirstPerson::SetEnabled(firstPersonFacing && firstPersonActive);
-        FirstPerson::SetHeadCamera(firstPersonActive && firstPersonHeadCamera, firstPersonEyeBias);
-
-        if (firstPersonProbe != lastProbe) {
-            if (firstPersonProbe) OpenLog();
-            FirstPerson::SetFacingOffset(firstPersonOffset);
-        FirstPerson::SetRequestOffset(firstPersonRequestOffset);
-    FirstPerson::SetRequestOffset(firstPersonRequestOffset);
-    FirstPerson::SetStrafe(firstPersonActive);
-    FirstPerson::SetProbe(firstPersonProbe, firstPersonProbeMs);
-            lastProbe = firstPersonProbe;
-        }
-        FirstPerson::SetFacingOffset(firstPersonOffset);
-        FirstPerson::SetRequestOffset(firstPersonRequestOffset);
-    FirstPerson::SetRequestOffset(firstPersonRequestOffset);
-        FirstPerson::SetStrafe(firstPersonActive);
-        FirstPerson::SetEyePush(firstPersonActive ? firstPersonEyePush : 0.0f);
-        FirstPerson::SetHideParts(firstPersonHideParts);
-    FirstPerson::SetHideHead(firstPersonActive && firstPersonHideHead);
-        FirstPerson::SetActionYield(firstPersonActionGap, firstPersonActionHold);
-        FirstPerson::SetArms(firstPersonArmRaise, firstPersonArmForward, firstPersonArmFollow, firstPersonLookDownLean);
-        FirstPerson::SetHands(firstPersonHandDrop, firstPersonWristBend);
-        FirstPerson::SetDualWield(dualWieldSpacing, dualWieldAngle);
-        FirstPerson::SetViewmodel(viewmodelFOV, viewmodelRight, viewmodelUp, viewmodelForward);
-        FirstPerson::SetFeel(firstPersonHeadBob, firstPersonSway, firstPersonSmoothing, firstPersonLateFix);
+        UpdateCamera();                         // reads the file again when it was changed
+        if (enableLog || firstPersonProbe) OpenLog();
+        ApplyFirstPerson();
         FirstPerson::Poll();
         Hud::Poll();
+        Window::Poll();
         Sleep(50);
     }
     return 0;
@@ -723,6 +653,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         // call into freed memory the next time the player turns.
         FirstPerson::Shutdown();
         Hud::Remove();
+        Window::Remove();
         break;
     }
     return TRUE;

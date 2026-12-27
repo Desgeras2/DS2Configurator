@@ -155,6 +155,8 @@
     <ClInclude Include="firstperson.h" />
     <ClInclude Include="framework.h" />
     <ClInclude Include="hud.h" />
+    <ClInclude Include="hook.h" />
+    <ClInclude Include="window.h" />
     <ClInclude Include="pch.h" />
   </ItemGroup>
   <ItemGroup>
@@ -162,6 +164,7 @@
     <ClCompile Include="firstperson.cpp" />
     <ClCompile Include="guarded.cpp" />
     <ClCompile Include="hud.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
+    <ClCompile Include="window.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="menu.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="files\inflate.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
     <ClCompile Include="files\dcx.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>

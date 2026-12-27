@@ -4,9 +4,11 @@
 #pragma once
 #include <string>
 
-extern float customFOV, firstPersonFOV, cameraDistance, customHeight, followRate;
+extern float customFOV, firstPersonFOV, cameraDistance, customHeight, cameraSide, followRate;
 extern bool  disableAutoRotation, cutsceneLetterboxing, enableLog, firstPersonProbe;
 extern bool  firstPersonView, firstPersonActive;
+extern bool  borderlessWindow, doubleClickFix;
+extern bool  reticle; extern float reticleSize;
 extern float firstPersonArmFollow, firstPersonLookDownLean, firstPersonWristBend;
 extern float firstPersonHeadBob, firstPersonSway, firstPersonSmoothing;
 extern float viewmodelFOV, viewmodelRight, viewmodelUp, viewmodelForward;

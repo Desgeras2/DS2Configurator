@@ -1,0 +1,180 @@
+// THE GAME'S WINDOW AND MOUSE
+//
+// Read from the executable (offsets from its base):
+//
+//   0xAE9560  once a frame, on the window's own thread: compares the display
+//             settings that are asked for with those in use and switches the window,
+//             the swap chain and everything drawn over when they differ
+//     display + 0xC58  in use:    windowed size, fullscreen size, fullscreen flag
+//     display + 0xCA4  asked for: the same three
+//     display + 0x20   its window
+//   So borderless is asking that function for a window of the monitor's size, and
+//   taking the frame off afterwards. What was asked for is put back right after the
+//   call, so the game's own options never see it, and turning borderless off is
+//   simply not asking: the game goes back to its own mode by itself.
+//
+//   0xB09BF3, 0xB09D84  in the mouse's update, left and right button: a press that
+//             comes soon after the last one is taken for a double click and does not
+//             count as a press. The branch around that is made to be always taken.
+#include "window.h"
+#include "hook.h"
+#include "settings.h"
+#include <dinput.h>
+
+namespace Window {
+namespace {
+typedef unsigned long long U64;
+U64 g_exe = 0;
+void (*g_log)(const char*, ...) = nullptr;
+
+// ---- borderless ----------------------------------------------------------------
+const U64 FRAME = 0xAE9560;
+const BYTE FRAME_IS[16] = { 0x40,0x55, 0x41,0x56, 0x48,0x8D,0x6C,0x24,0xB1, 0x48,0x81,0xEC,0xB8,0x00,0x00,0x00 };
+const int IN_USE = 0xC58, ASKED = 0xCA4, WINDOW = 0x20;
+struct Mode { int w, h, fullW, fullH; BYTE full; };
+typedef void (*FrameFn)(BYTE*);
+FrameFn g_frame = nullptr;
+Hooks::Patch g_patch = {};
+volatile LONG g_frames = 0, g_fitted = 0, g_faults = 0, g_isW = 0, g_isH = 0;
+bool g_on = false;                      // the frame was taken off
+
+bool MonitorOf(HWND w, RECT& r) {
+    MONITORINFO m = { sizeof m }; if (!GetMonitorInfoA(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &m)) return false;
+    r = m.rcMonitor; return true;
+}
+const LONG_PTR FRAMED = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+void Fit(HWND w, const RECT& m) {
+    RECT is; if (IsIconic(w) || !GetWindowRect(w, &is)) return;
+    const LONG_PTR style = GetWindowLongPtrA(w, GWL_STYLE), ex = GetWindowLongPtrA(w, GWL_EXSTYLE);
+    const LONG_PTR style2 = (style & ~FRAMED) | WS_POPUP, ex2 = ex & ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+    if (style == style2 && ex == ex2 && EqualRect(&is, &m)) return;
+    static DWORD at = 0; static int tries = 0;      // never a tug of war with something else that moves it
+    if (GetTickCount() - at > 10000) tries = 0;
+    if (tries > 40) return;
+    at = GetTickCount(); ++tries;
+    if (style != style2) SetWindowLongPtrA(w, GWL_STYLE, style2);
+    if (ex != ex2) SetWindowLongPtrA(w, GWL_EXSTYLE, ex2);
+    SetWindowPos(w, nullptr, m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    InterlockedIncrement(&g_fitted);
+}
+// The frame back on, in the middle of the screen, for the mode the game goes back to.
+void Unfit(HWND w, const Mode& asked) {
+    if (asked.full) return;                                 // the game gives its fullscreen window its own style
+    SetWindowLongPtrA(w, GWL_STYLE, GetWindowLongPtrA(w, GWL_STYLE) | 0x82CB0000);
+    SetWindowLongPtrA(w, GWL_EXSTYLE, GetWindowLongPtrA(w, GWL_EXSTYLE) | 0x300);
+    RECT m, r = { 0, 0, asked.w, asked.h }; if (!MonitorOf(w, m)) return;
+    AdjustWindowRectEx(&r, (DWORD)GetWindowLongPtrA(w, GWL_STYLE), FALSE, (DWORD)GetWindowLongPtrA(w, GWL_EXSTYLE));
+    const int cw = r.right - r.left, ch = r.bottom - r.top;
+    SetWindowPos(w, nullptr, max(m.left, (m.left + m.right - cw) / 2), max(m.top, (m.top + m.bottom - ch) / 2), cw, ch, SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED);
+}
+
+void OnFrame(BYTE* display) {
+    Mode kept = {}; bool ask = false; HWND w = nullptr; RECT m = {};
+    __try {
+        w = *(HWND*)(display + WINDOW);
+        if (w && IsWindow(w) && MonitorOf(w, m)) {
+            Mode* const asked = (Mode*)(display + ASKED);
+            if (borderlessWindow) {
+                kept = *asked; ask = true;
+                asked->w = m.right - m.left; asked->h = m.bottom - m.top; asked->full = 0;
+            } else if (g_on) { g_on = false; Unfit(w, *asked); }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { ask = false; InterlockedIncrement(&g_faults); }
+    g_frame(display);
+    if (!ask) return;
+    __try {
+        memcpy(display + ASKED, &kept, 17);                  // not its padding
+        const Mode* const now = (const Mode*)(display + IN_USE);
+        g_isW = now->w; g_isH = now->h;
+        if (!now->full) { g_on = true; Fit(w, m); }
+        InterlockedIncrement(&g_frames);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { InterlockedIncrement(&g_faults); }
+}
+
+// ---- the double click ------------------------------------------------------------
+const U64 CLICKS[2] = { 0xB09BF3, 0xB09D84 };
+const BYTE CLICK_WAS[6] = { 0x0F, 0x85, 0x7F, 0x00, 0x00, 0x00 }, CLICK_NOW[6] = { 0x90, 0xE9, 0x7F, 0x00, 0x00, 0x00 };
+bool g_clickFixed = false, g_clickKnown = false;
+bool AreBytes(const void* at, const void* is, size_t n) { __try { return !memcmp(at, is, n); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; } }
+void FixClicks(bool on) {
+    if (!g_clickKnown || on == g_clickFixed) return;
+    bool ok = true; for (U64 at : CLICKS) ok = Hooks::Write((void*)(g_exe + at), on ? CLICK_NOW : CLICK_WAS, 6) && ok;
+    g_clickFixed = on; if (g_log) g_log("mouse: double click fix %s%s", on ? "on" : "off", ok ? "" : " - FAILED");
+}
+
+// ---- the menu's input stays the menu's -------------------------------------------
+//
+// The loader keeps the mouse and keyboard from the game while the menu holds them,
+// but lets a button through that is still down when it lets go. These sit in front
+// of the game's own DirectInput devices: every device of one kind shares one table.
+volatile LONG g_hold = 0, g_held = 0;
+typedef HRESULT(STDMETHODCALLTYPE* StateFn)(void*, DWORD, void*);
+typedef HRESULT(STDMETHODCALLTYPE* DataFn)(void*, DWORD, DIDEVICEOBJECTDATA*, DWORD*, DWORD);
+struct Table { void** at; StateFn state; DataFn data; } g_tables[6] = {}; int g_tableN = 0;
+const Table* Of(void* dev) { void** const t = *(void***)dev; for (int i = 0; i < g_tableN; i++) if (g_tables[i].at == t) return &g_tables[i]; return nullptr; }
+
+HRESULT STDMETHODCALLTYPE OnState(void* dev, DWORD size, void* out) {
+    const Table* const t = Of(dev); if (!t) return E_FAIL;
+    const HRESULT hr = t->state(dev, size, out);
+    if (g_hold && SUCCEEDED(hr) && out && (size == sizeof(DIMOUSESTATE) || size == sizeof(DIMOUSESTATE2) || size == 256)) { memset(out, 0, size); InterlockedIncrement(&g_held); }
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE OnData(void* dev, DWORD each, DIDEVICEOBJECTDATA* out, DWORD* count, DWORD flags) {
+    const Table* const t = Of(dev); if (!t) return E_FAIL;
+    const HRESULT hr = t->data(dev, each, out, count, flags);
+    if (!g_hold || FAILED(hr) || !out || !count || each < sizeof(DIDEVICEOBJECTDATA)) return hr;
+    DWORD n = 0;                        // only what is let go (a zero) is still told, so nothing stays down
+    for (DWORD i = 0; i < *count; i++) {
+        const DIDEVICEOBJECTDATA* const d = (const DIDEVICEOBJECTDATA*)((BYTE*)out + (size_t)i * each);
+        if (d->dwData) { InterlockedIncrement(&g_held); continue; }
+        if (n != i) memmove((BYTE*)out + (size_t)n * each, d, each);
+        n++;
+    }
+    *count = n; return hr;
+}
+const GUID kMouse = { 0x6F1D2B60, 0xD5A0, 0x11CF, { 0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00 } }, kKeys = { 0x6F1D2B61, 0xD5A0, 0x11CF, { 0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00 } };
+const GUID kWide = { 0xBF798031, 0x483A, 0x4DA2, { 0xAA,0x99,0x5D,0x64,0xED,0x36,0x97,0x00 } }, kAnsi = { 0xBF798030, 0x483A, 0x4DA2, { 0xAA,0x99,0x5D,0x64,0xED,0x36,0x97,0x00 } };
+void HookDevices() {
+    typedef HRESULT(WINAPI* Create)(HINSTANCE, DWORD, REFIID, void**, IUnknown*);
+    char path[MAX_PATH]; const UINT n = GetSystemDirectoryA(path, MAX_PATH - 16); if (!n) return; strcpy(path + n, "\\dinput8.dll");
+    const HMODULE lib = LoadLibraryA(path); const Create make = lib ? (Create)GetProcAddress(lib, "DirectInput8Create") : nullptr;
+    if (make) for (const GUID* face : { &kWide, &kAnsi }) {
+        void* di = nullptr; if (FAILED(make(GetModuleHandleA(nullptr), 0x800, *face, &di, nullptr)) || !di) continue;
+        for (const GUID* what : { &kMouse, &kKeys }) {
+            void* dev = nullptr; if (FAILED(((HRESULT(STDMETHODCALLTYPE*)(void*, REFGUID, void**, IUnknown*))(*(void***)di)[3])(di, *what, &dev, nullptr)) || !dev) continue;
+            void** const t = *(void***)dev;
+            if (!Of(dev) && g_tableN < 6) {
+                Table& e = g_tables[g_tableN]; e = { t, (StateFn)t[9], (DataFn)t[10] }; MemoryBarrier(); g_tableN++;
+                void* const ours[2] = { (void*)&OnState, (void*)&OnData }; Hooks::Write(&t[9], ours, sizeof ours);
+            }
+            ((ULONG(STDMETHODCALLTYPE*)(void*))t[2])(dev);
+        }
+        ((ULONG(STDMETHODCALLTYPE*)(void*))(*(void***)di)[2])(di);
+    }
+    if (g_log) g_log("mouse: %d kinds of device kept from the game while the menu is open", g_tableN);
+}
+} // namespace
+
+void HoldInput(bool hold) { InterlockedExchange(&g_hold, hold); }
+
+void Install(U64 exeBase, void (*log)(const char*, ...)) {
+    g_exe = exeBase; g_log = log;
+    BYTE* const room = Hooks::Room();
+    const bool ok = room && Hooks::Put(g_patch, g_exe + FRAME, FRAME_IS, sizeof FRAME_IS, (void*)&OnFrame, room, (void**)&g_frame);
+    g_clickKnown = AreBytes((void*)(g_exe + CLICKS[0]), CLICK_WAS, 6) && AreBytes((void*)(g_exe + CLICKS[1]), CLICK_WAS, 6);
+    if (g_log) g_log("window: borderless %s, double click fix %s, screen %d x %d%s", ok ? "ready" : "NOT ready", g_clickKnown ? "ready" : "NOT ready",
+                     GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), IsProcessDPIAware() ? "" : " (scaled)");
+    HookDevices();
+    FixClicks(doubleClickFix);
+}
+void Remove() {
+    Hooks::Take(g_patch); FixClicks(false);
+    for (int i = 0; i < g_tableN; i++) { void** const t = g_tables[i].at; if (t[9] == (void*)&OnState && t[10] == (void*)&OnData) { void* const was[2] = { (void*)g_tables[i].state, (void*)g_tables[i].data }; Hooks::Write(&t[9], was, sizeof was); } }
+}
+void Poll() {
+    FixClicks(doubleClickFix);
+    static LONG fitted = 0, w = 0, h = 0, held = 0, faults = 0; if (!g_log) return;
+    if (fitted != g_fitted || w != g_isW || h != g_isH || faults != g_faults) { fitted = g_fitted; w = g_isW; h = g_isH; faults = g_faults; g_log("window: borderless %d x %d, frame taken off %ld times, %ld frames, %ld faults", w, h, fitted, g_frames, faults); }
+    static ULONGLONG at = 0; if (held != g_held && GetTickCount64() - at > 5000) { at = GetTickCount64(); held = g_held; g_log("mouse: %ld presses and moves kept from the game", held); }
+}
+} // namespace Window

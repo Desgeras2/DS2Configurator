@@ -6,7 +6,8 @@ DWORD64 AOBScan(DWORD64,DWORD64,const BYTE*,const BYTE*,size_t);
 DWORD64 ResolveRIP(DWORD64,int,int);
 bool IsValidPointer(void*,size_t);
 bool WriteProtectedMemory(void*,const void*,size_t);
-void HideLetterbox(DWORD64 lbPtrAddr);
+void ShowLetterbox(DWORD64 lbPtrAddr, bool show);
+bool SetFloat(void* at, float v);
 DWORD64 AOBScan(DWORD64 start, DWORD64 end, const BYTE* sig, const BYTE* mask, size_t len) {
     for (DWORD64 addr = start; addr < end - len; addr++) {
         bool match = true;
@@ -52,16 +53,26 @@ bool WriteProtectedMemory(void* address, const void* data, size_t size) {
     return success;
 }
 
-void HideLetterbox(DWORD64 lbPtrAddr) {
-        __try {
-            DWORD64 p = *(DWORD64*)lbPtrAddr;    if (!p) goto lb_done;
-            p = *(DWORD64*)(p + 0x8);  if (!p) goto lb_done;
-            p = *(DWORD64*)(p + 0x20); if (!p) goto lb_done;
-            p = *(DWORD64*)(p + 0xE0); if (!p) goto lb_done;
-            p = *(DWORD64*)(p + 0x8);  if (!p) goto lb_done;
-            p = *(DWORD64*)(p + 0x70); if (!p) goto lb_done;
-            p = *(DWORD64*)(p + 0x38); if (!p) goto lb_done;
-            *((BYTE*)(p + 0xC3)) = 0x42;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {}
-        lb_done:;
+// A float of the game's own data: written only when it is something else.
+bool SetFloat(void* at, float v) {
+    __try {
+        if (memcmp(at, &v, sizeof v)) *(float*)at = v;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// The bars' blend byte in the menu data. What the game had there is kept, so
+// switching the bars back on puts it back.
+void ShowLetterbox(DWORD64 lbPtrAddr, bool show) {
+    const BYTE OFF = 0x42; static BYTE* where = nullptr; static BYTE was = 0;
+    if (show && !where) return;
+    __try {
+        DWORD64 p = *(DWORD64*)lbPtrAddr;
+        const int path[] = { 0x8, 0x20, 0xE0, 0x8, 0x70, 0x38 };
+        for (int step : path) { if (!p) return; p = *(DWORD64*)(p + step); }
+        if (!p) return;
+        BYTE* const at = (BYTE*)(p + 0xC3);
+        if (!show) { if (*at != OFF) { was = *at; where = at; *at = OFF; } }
+        else { if (at == where && *at == OFF) *at = was; where = nullptr; }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
