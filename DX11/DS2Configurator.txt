@@ -7,6 +7,32 @@ Follow Rate = 0.150
 Camera Auto Rotation = False
 Cutscene Letterboxing = False
 
+# First person (press V in game to switch it on and off)
+First Person View = True
+First Person Facing = True
+First Person Head Camera = True
+First Person Hide Head = True
+First Person Arm Raise = 0.24
+First Person Arm Forward = 0.15
+First Person Arm Follow = 0.8
+First Person Look Down Lean = 0.14
+# Field of view in first person, in radians like FOV above. Go as wide as you like.
+First Person FOV = 1.536
+# How much of his head bob reaches the view, 0 to 1.
+First Person Head Bob = 0.25
+# How much the hands trail behind when you turn. 0 is off.
+First Person Sway = 1.0
+# How much uneven steps are smoothed out of the camera. 0 is off.
+First Person Smoothing = 1.0
+# How far below eye level the hands rest (meters), and the most the wrists bend (degrees).
+# Changes apply as soon as you save, while the game runs.
+First Person Hand Drop = 0.24
+First Person Wrist Bend = 25
+
+# Writes DS2Configurator.log next to this file. Set both to False when done testing.
+Log = True
+First Person Probe = True
+
 # Default Settings
 # FOV = 0.768
 # Distance = 3.6

@@ -109,6 +109,19 @@ void SetStrafe(bool on);
 // the camera stops responding - so the boom keeps a working length and the
 // camera is moved up it instead, which is what puts the eye at the head.
 void SetEyePush(float meters);
+// How far the drawn arms and weapon are raised and moved forward (meters), how
+// much they follow the view up and down (0 to 1), and how far the eyes lean
+// forward when looking straight down (meters).
+void SetArms(float up, float ahead, float pitch, float downAhead);
+
+// How far below the eyes the hands rest (meters) and how much the wrists may bend.
+void SetHands(float below, float wristDegrees);
+
+// How much of his head's movement reaches the view, how much the hands trail a
+// turn, how much his steps are smoothed, and whether the body is turned with the
+// final view.
+void SetFieldOfView(float vertical);         // radians; keeps the neck out of any view
+void SetFeel(float bob, float sway, float smoothing, bool late);
 
 // Drive the camera's Height from the head bone every frame, on the game
 // thread, so the view sits at his eyes and moves with the animation. `bias`

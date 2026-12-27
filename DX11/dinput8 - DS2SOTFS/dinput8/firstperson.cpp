@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "firstperson.h"
 #include <math.h>
+#include <stdio.h>
+#include <string.h>
 
 namespace FirstPerson {
 
@@ -849,8 +851,9 @@ static bool PartIsPlayers(void* part) {
 // transform is 16-byte rows from +0x510 - right, up, forward, position - and
 // the forward row is checked for unit length before anything is moved, so a
 // wrong guess about the layout cannot send the camera to infinity.
+static bool g_pivotFromBodyLive();
 static void CameraToHead() {
-    if (g_eyePush <= 0.0f) return;
+    if (g_eyePush <= 0.0f || g_pivotFromBodyLive()) return;     // the eyes are placed after the camera update now
     __try {
         unsigned char* cam = (unsigned char*)g_cameraObject2;
         if (!cam) return;
@@ -1013,6 +1016,7 @@ static void RemovePartDrawHook() {
     g_origPartDraw = nullptr;
 }
 
+static bool InMenu();
 static void ApplyHeadHide();   // defined below; called from the turn hook
 
 // --- the roll hand-off, the smooth return, and the head camera --------------
@@ -1121,41 +1125,15 @@ static const size_t    OFF_CAMERA_HEIGHT = 0xD40;
 // grows as he leans into a run or a roll (measured, +0.1 to +0.66).
 static const size_t    OFF_CAMERA_SIDE    = 0xD3C;
 static const size_t    OFF_CAMERA_FORWARD = 0xD44;
-// How far in front of the head bone's center the eye sits, in meters.
-// FIXED, not taken from the head bone. The head's side and forward position
-// come from PlayerLookAtCtrl - the game's own head IK, which turns the head
-// toward where the CAMERA looks - so moving the camera with them is a
-// feedback loop: camera moves, head follows, camera moves again. That was the
-// constant jerk, even standing still. The height stays on the bone.
-// Measured from the head bone, not from his feet: the boom is 0.10 (see
-// dllmain), so 0.24 puts the eye 14 cm in front of the head's center. 0.18
-// (8 cm) still showed the inside of his collar; 0.30 (20 cm) was too far.
-static float  g_eyeForward = 0.24f;
 // From the head bone's center to his eyes, meters, along his head's forward.
 static const float EYE_AHEAD = 0.10f;
 static const float HEAD_FILTER = 10.0f;   // 1/s
 static float g_headF[3] = { 0, 0, 0 };
 static bool  g_headHaveF = false;
-static float  g_eyeSide = 0.0f, g_eyeAhead = 0.0f;
 static float  g_savedSide = 0.0f, g_savedAhead = 0.0f;
 static bool   g_offsetSaved = false;
-// Set while first person drives the pivot offset; read by the pivot stub.
+// Set while first person places the camera; read by the code stubs.
 static volatile unsigned char g_pivotFromBody = 0;
-static bool  g_pivHaveS = false, g_pivHavePrev = false;
-static bool  g_trkHave = false;
-// The eye's forward step in WORLD space, (x, 0, z, 0): the view heading times
-// the forward distance. Added to the pivot inside the camera update, so the
-// eye is always in front of where he LOOKS, whatever his body is doing.
-__declspec(align(16)) static float g_eyeVec[4] = { 0, 0, 0, 0 };
-// The head bone's side (x) and forward (z) offset from his feet, in his own
-// model space, this frame. The camera stub turns them into world space with
-// his body matrix, so the eye goes where his head goes - leaning into a run,
-// ducking into a roll - instead of staying above his feet while his body runs
-// ahead into the view.
-static volatile float g_eyeModelX = 0.0f, g_eyeModelZ = 0.0f;
-static float g_eyeLean = 0.0f;
-static bool  g_eyeLeanHave = false;
-static const float EYE_LEAN_FOLLOW = 6.0f;   // 1/s: a sprint lean arrives in ~0.15 s
 static bool   g_headCamera = false;
 static float  g_headBias = 0.0f;
 static float  g_eyeHeight = 0.0f;
@@ -1349,27 +1327,7 @@ static void RestorePivotOffset() {
     }
     g_offsetSaved = false;
     g_pivotFromBody = 0;
-    g_pivHaveS = false;
-    g_pivHavePrev = false;
-    g_trkHave = false;
 }
-
-// ONE PIVOT FOR BOTH HALVES OF THE CAMERA.
-//
-// exe+0x49B8C0 turns the pivot offset into two world points: +0x650 through
-// the CHARACTER's matrix, and the look-at +0x660 through the camera's OWN
-// frame (+0x610). The camera then sits on the line from +0x660 toward a point
-// orbiting +0x650. With the offset at (0, height, 0) the two agree, but a
-// forward offset sends them different ways, and with a short boom the line
-// between them swings wildly: the left-right shake seen standing still.
-// While first person drives the offset, the look-at is taken from the
-// character's point instead, so both are the same point in front of his face.
-// The 0x45 bytes replaced are relocated as they are (all rbx-relative), and a
-// flag chooses between them, so third person is untouched.
-static unsigned char* g_pivotAt = nullptr;
-static unsigned char  g_pivotSaved[16];
-static bool           g_pivotHooked = false;
-static const size_t   PIVOT_BLOCK = 0x45;
 
 static void EmitJump(unsigned char*& w, unsigned long long to) {
     *w++ = 0x68; *(unsigned int*)w = (unsigned int)(to & 0xFFFFFFFF); w += 4;
@@ -1378,262 +1336,9 @@ static void EmitJump(unsigned char*& w, unsigned long long to) {
     *w++ = 0xC3;
 }
 
-// THE CAMERA ARM. The view direction is the arm from the look-at to an
-// orbit point (+0x680), which exe+0x49B9AC drags along by the camera's OWN
-// estimate of his motion. Once the look-at is ours (his position + eye step),
-// the two ends moved by different amounts every frame, and with a 10 cm boom
-// a millimeter of mismatch is a visible twist of the view: the jerk while
-// strafing, and the shake at the top and bottom of the pitch range where the
-// arm is nearly vertical. While first person drives the look-at, the arm's
-// other end and the camera position are carried rigidly with it instead, so
-// only the player's own input turns the view.
-__declspec(align(16)) static float g_armDelta[4] = { 0, 0, 0, 0 };
-static float g_pivS[4] = { 0, 0, 0, 0 };      // look-at this frame
-static float g_pivPrev[4] = { 0, 0, 0, 0 };   // look-at the arm was last carried to
-static LARGE_INTEGER g_pivQpc = {}, g_pivFreq = {};
-// How fast the head's forward/sideways offset is followed, 1/s. The head
-// sways with every step of the strafe and backpedal cycles; followed at 20/s
-// that sway came straight through as jank. At 5/s the lean into a run or a
-// roll still arrives (a fifth of a second) and the step-by-step sway does not.
-// His POSITION is not filtered at all, so the view never trails him.
-static const float PIVOT_FOLLOW = 5.0f;
-
-static void JerkProbeRaw(unsigned char* cam, float dt);
-static void JerkProbeLook(unsigned char* cam, float dt);
-static float g_pivOff[3] = { 0, 0, 0 };        // smoothed head + eye offset, world
-static float g_trkX[3] = { 0, 0, 0 }, g_trkV[3] = { 0, 0, 0 }, g_trkRawPrev[3] = { 0, 0, 0 };
-static volatile float g_judderMax = 0.0f;
-// Tracker bandwidth, 1/s. Higher follows faster changes of speed (a stop, a
-// start) more tightly; lower takes out more unevenness.
-static const float TRACK_RATE = 22.0f;
-static float g_camSpeedF = 0.0f;
-// CamTail: the head offset as placed this frame, and the heading it used.
-static float g_tailW[2] = { 0, 0 };
-static float g_tailYaw = 0.0f;
-static bool  g_tailOk = false;
-static volatile LONG g_tailFixes = 0;
-static volatile LONG g_tailCalls = 0, g_tailB1 = 0, g_tailB2 = 0, g_tailB3 = 0, g_tailB4 = 0;
+// True while his body is held to the view (not sprinting, rolling or acting).
 static volatile bool g_bodyLocked = false;
-
-// CAMERA RECORD (first person only; reads the camera's own last look point
-// and position, nothing of the character's). Per tick: the largest per-frame
-// change in heading and in pitch, how many frames the heading turned AGAINST
-// the frame before (a camera fighting the mouse), and the largest per-frame
-// jump of the camera position.
-static float g_crYawPrev = 0.0f, g_crPitchPrev = 0.0f, g_crYawStepPrev = 0.0f;
-static float g_crPos[3] = { 0, 0, 0 };
-static bool  g_crHave = false;
-static volatile float g_crYawStepMax = 0.0f, g_crPitchStepMax = 0.0f, g_crPosStepMax = 0.0f;
-static volatile LONG  g_crReversals = 0, g_crFrames = 0;
-static void CamRecord(const float* look, const float* pos, float dt) {
-    (void)dt;
-    float f[3] = { look[0] - pos[0], look[1] - pos[1], look[2] - pos[2] };
-    float h = sqrtf(f[0] * f[0] + f[2] * f[2]);
-    if (h < 1e-5f && fabsf(f[1]) < 1e-5f) return;
-    float yaw = atan2f(f[0], f[2]);
-    float pitch = atan2f(f[1], h);
-    if (g_crHave) {
-        float ys = WrapAngle(yaw - g_crYawPrev);
-        float ps = pitch - g_crPitchPrev;
-        if (fabsf(ys) > g_crYawStepMax) g_crYawStepMax = fabsf(ys);
-        if (fabsf(ps) > g_crPitchStepMax) g_crPitchStepMax = fabsf(ps);
-        if (fabsf(ys) > 0.002f && fabsf(g_crYawStepPrev) > 0.002f && (ys > 0) != (g_crYawStepPrev > 0))
-            InterlockedIncrement(&g_crReversals);
-        g_crYawStepPrev = ys;
-        float dx = pos[0] - g_crPos[0], dy = pos[1] - g_crPos[1], dz = pos[2] - g_crPos[2];
-        float st = sqrtf(dx * dx + dy * dy + dz * dz);
-        if (st < 2.0f && st > g_crPosStepMax) g_crPosStepMax = st;
-        InterlockedIncrement(&g_crFrames);
-    }
-    g_crYawPrev = yaw; g_crPitchPrev = pitch;
-    g_crPos[0] = pos[0]; g_crPos[1] = pos[1]; g_crPos[2] = pos[2];
-    g_crHave = true;
-}
-static const float FP_BOOM = 0.10f;      // must match dllmain's first person distance
-
-static void PivotLookAt(unsigned char* cam) {
-    float* p = (float*)(cam + 0x650);
-    float dt = 1.0f / 60.0f;
-    LARGE_INTEGER now; QueryPerformanceCounter(&now);
-    if (!g_pivFreq.QuadPart) QueryPerformanceFrequency(&g_pivFreq);
-    if (g_pivQpc.QuadPart && g_pivFreq.QuadPart)
-        dt = (float)(now.QuadPart - g_pivQpc.QuadPart) / (float)g_pivFreq.QuadPart;
-    g_pivQpc = now;
-    if (dt < 0.0f) dt = 0.0f;
-    if (dt > 0.1f) dt = 0.1f;
-    // p is already his eye point in the world: the game built it from the
-    // head bone offsets with his body matrix. Nothing is filtered.
-    //
-    // The camera sits BOOM meters back from its look point along the view,
-    // so the look point is moved that far forward along the view to put the
-    // camera itself on his eyes. The view direction is taken from last
-    // frame's camera: from its position (+0x670) to its look point (+0x660).
-    const float* lookPrev = (const float*)(cam + 0x660);
-    const float* posPrev  = (const float*)(cam + 0x670);
-    CamRecord(lookPrev, posPrev, dt);
-    float f[3] = { lookPrev[0] - posPrev[0], lookPrev[1] - posPrev[1], lookPrev[2] - posPrev[2] };
-    float fl = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
-    float comp[3] = { 0, 0, 0 };
-    if (fl > 0.001f && fl < 5.0f)
-        for (int i = 0; i < 3; i++) comp[i] = f[i] / fl * FP_BOOM;
-    float body[3] = { p[0], p[1], p[2] };
-    // Remember what the offset rows were this frame, for CamTail below.
-    {
-        const float* rx = (const float*)(cam + 0x610);
-        const float* rz = (const float*)(cam + 0x630);
-        float lx = rx[0] * rx[0] + rx[1] * rx[1] + rx[2] * rx[2];
-        float lz = rz[0] * rz[0] + rz[1] * rz[1] + rz[2] * rz[2];
-        g_tailOk = (lx > 0.8f && lx < 1.2f && lz > 0.8f && lz < 1.2f);
-        if (g_tailOk) {
-            float ox = g_headF[0], oz = g_headF[2] + EYE_AHEAD;
-            g_tailW[0] = ox * rx[0] + oz * rz[0];
-            g_tailW[1] = ox * rx[2] + oz * rz[2];
-            g_tailYaw = atan2f(rz[0], rz[2]);
-        }
-    }
-    float jumpB = fabsf(body[0] - g_trkX[0]) + fabsf(body[1] - g_trkX[1]) + fabsf(body[2] - g_trkX[2]);
-    if (!g_trkHave || jumpB > 3.0f) g_pivHavePrev = false;   // a teleport: re-seat the arm
-    // Speed for the sprint test, from how far the point moved.
-    if (g_trkHave && dt > 0.0005f) {
-        float vx = (body[0] - g_trkX[0]) / dt, vz = (body[2] - g_trkX[2]) / dt;
-        float v = sqrtf(vx * vx + vz * vz);
-        if (v < 30.0f) g_camSpeedF += (v - g_camSpeedF) * (1.0f - expf(-dt * 10.0f));
-        g_camSpeed = g_camSpeedF;
-    }
-    for (int i = 0; i < 3; i++) g_trkX[i] = body[i];
-    g_trkHave = true;
-    p[0] = g_pivS[0] = body[0] + comp[0];
-    p[1] = g_pivS[1] = body[1] + comp[1];
-    p[2] = g_pivS[2] = body[2] + comp[2];
-}
-
-// MOTION PROBE - every camera frame, first person OR third person, so the two
-// can be compared (the working case is measured too). It records the frame
-// time and how far his body point moved, and counts frames where the step
-// is far from the recent average: a "stall" (under a quarter of it) or a
-// "burst" (over 1.75x). If third person shows the same counts, the
-// unevenness is the game's, not this mod's.
-static LARGE_INTEGER g_prbQpc = {};
-static float g_prbPrev[3] = { 0, 0, 0 };
-static bool  g_prbHave = false;
-static float g_prbAvgStep = 0.0f;
-static volatile LONG g_prbFrames = 0, g_prbStalls = 0, g_prbBursts = 0;
-static volatile float g_prbDtMin = 1.0f, g_prbDtMax = 0.0f;
-static int   g_prbTrace = 0;
-static ULONGLONG g_prbNextTrace = 0;
-struct PrbRow { float dt, step, avg; unsigned char fp; };
-static PrbRow g_prbRows[120];
-static volatile LONG g_prbRowCount = 0;
-static volatile LONG g_prbRowsReady = 0;
-
-static void ProbeBody(unsigned char* cam) {
-    LARGE_INTEGER now; QueryPerformanceCounter(&now);
-    if (!g_pivFreq.QuadPart) QueryPerformanceFrequency(&g_pivFreq);
-    float dt = 0.0f;
-    if (g_prbQpc.QuadPart && g_pivFreq.QuadPart)
-        dt = (float)(now.QuadPart - g_prbQpc.QuadPart) / (float)g_pivFreq.QuadPart;
-    g_prbQpc = now;
-    const float* p = (const float*)(cam + 0x650);
-    float x = p[0], y = p[1], z = p[2];
-    if (x != x || z != z) return;
-    JerkProbeRaw(cam, dt);
-    if (g_prbHave && dt > 0.0f && dt < 0.25f) {
-        float dx = x - g_prbPrev[0], dz = z - g_prbPrev[2];
-        float step = sqrtf(dx * dx + dz * dz);
-        if (step < 2.0f) {
-            InterlockedIncrement(&g_prbFrames);
-            if (dt < g_prbDtMin) g_prbDtMin = dt;
-            if (dt > g_prbDtMax) g_prbDtMax = dt;
-            // Compare speed, not step, so a longer frame is not a "burst".
-            float v = step / dt;
-            if (g_prbAvgStep > 1.0f) {
-                if (v < 0.25f * g_prbAvgStep) InterlockedIncrement(&g_prbStalls);
-                else if (v > 1.75f * g_prbAvgStep) InterlockedIncrement(&g_prbBursts);
-            }
-            g_prbAvgStep += (v - g_prbAvgStep) * 0.25f;
-            // One trace of 120 frames at most every 20 s, while he moves.
-            ULONGLONG ms = GetTickCount64();
-            if (g_prbTrace == 0 && g_prbAvgStep > 2.0f && ms >= g_prbNextTrace &&
-                InterlockedCompareExchange(&g_prbRowsReady, 0, 0) == 0) {
-                g_prbTrace = 120; g_prbRowCount = 0; g_prbNextTrace = ms + 20000;
-            }
-            if (g_prbTrace > 0) {
-                PrbRow& r = g_prbRows[g_prbRowCount++];
-                r.dt = dt; r.step = step; r.avg = g_prbAvgStep; r.fp = g_pivotFromBody;
-                if (--g_prbTrace == 0) InterlockedExchange(&g_prbRowsReady, 1);
-            }
-        }
-    }
-    g_prbPrev[0] = x; g_prbPrev[1] = y; g_prbPrev[2] = z;
-    g_prbHave = true;
-}
-
-// JERK PROBE. For each thing that moves on screen, the change in its
-// per-frame step (a second difference, normalized to 144 fps): a smooth
-// motion keeps that near zero however fast it goes; a jerk is a spike.
-//   raw   - his body point as the game computes it (before this mod)
-//   look  - the camera's look point after this mod (first person only)
-//   h     - the camera height after this mod (first person only)
-//   cam   - the view's heading (from the camera basis the mod reads)
-//   body  - his body's heading (the character's own facing getter)
-struct JerkCh { float prev, prev2; bool n1, n2; float maxAbs, sumAbs; LONG n; };
-static JerkCh g_jRawX, g_jRawZ, g_jLookX, g_jLookZ, g_jH, g_jCam, g_jBody;
-static void JerkFeed(JerkCh& c, float v, float dtN, bool angle) {
-    if (c.n1 && c.n2) {
-        float s1 = v - c.prev, s0 = c.prev - c.prev2;
-        if (angle) { s1 = WrapAngle(s1); s0 = WrapAngle(s0); }
-        float a = fabsf(s1 - s0) * dtN;
-        if (a < 5.0f) {
-            if (a > c.maxAbs) c.maxAbs = a;
-            c.sumAbs += a; c.n++;
-        }
-    }
-    c.prev2 = c.prev; c.n2 = c.n1; c.prev = v; c.n1 = true;
-}
-static void JerkReset(JerkCh& c) { c.maxAbs = 0.0f; c.sumAbs = 0.0f; c.n = 0; }
-static float JerkAvg(const JerkCh& c) { return c.n ? c.sumAbs / (float)c.n : 0.0f; }
-
-static void JerkProbeRaw(unsigned char* cam, float dt) {
-    if (dt <= 0.0f || dt > 0.1f) return;
-    float dtN = 0.0069f / dt;                 // steps rescaled to a 144 fps frame
-    dtN *= dtN;
-    const float* p = (const float*)(cam + 0x650);
-    JerkFeed(g_jRawX, p[0], dtN, false);
-    JerkFeed(g_jRawZ, p[2], dtN, false);
-    float yaw;
-    if (CameraYawNow(&yaw)) JerkFeed(g_jCam, yaw, dtN, true);
-    void* owner = g_probeOwner;
-    float live;
-    if (owner && LiveFacingYaw(owner, &live)) JerkFeed(g_jBody, live, dtN, true);
-}
-
-static void JerkProbeLook(unsigned char* cam, float dt) {
-    if (dt <= 0.0f || dt > 0.1f) return;
-    float dtN = 0.0069f / dt; dtN *= dtN;
-    const float* p = (const float*)(cam + 0x650);
-    JerkFeed(g_jLookX, p[0], dtN, false);
-    JerkFeed(g_jLookZ, p[2], dtN, false);
-    JerkFeed(g_jH, p[1], dtN, false);
-}
-
-static void PivotArm(unsigned char* cam) {
-    float* look = (float*)(cam + 0x650);
-    float* pos  = (float*)(cam + 0x670);
-    float* orb  = (float*)(cam + 0x680);
-    if (!g_pivHavePrev) {
-        // First frame: the game's own step, then remember where we are.
-        for (int i = 0; i < 3; i++) { pos[i] += g_armDelta[i]; orb[i] += g_armDelta[i]; }
-        for (int i = 0; i < 3; i++) g_pivPrev[i] = look[i];
-        g_pivHavePrev = true;
-        return;
-    }
-    for (int i = 0; i < 3; i++) {
-        float move = look[i] - g_pivPrev[i];
-        pos[i] += move;
-        orb[i] += move;
-        g_pivPrev[i] = look[i];
-    }
-}
+static LARGE_INTEGER g_pivFreq = {};
 
 // Calls fn(rbx) from inside game code, saving every volatile register.
 static void EmitCallC(unsigned char*& w, void* fn) {
@@ -1675,55 +1380,6 @@ static void EmitFlagTest(unsigned char*& w, unsigned char** jneAt) {
     *w++ = 0x80; *w++ = 0x38; *w++ = 0x00;
     *w++ = 0x58;
     *w++ = 0x75; *jneAt = w++;
-}
-
-static unsigned char* g_armAt = nullptr;
-static unsigned char  g_armSaved[31];
-static bool           g_armHooked = false;
-static const size_t   ARM_BLOCK = 31;
-
-static void InstallArmHook() {
-    if (g_armHooked) return;
-    g_armAt = ScanUnique(
-        "0F 28 C2 0F 58 83 70 06 00 00 0F 29 83 70 06 00 00 0F 58 93 80 06 00 00 "
-        "0F 29 93 80 06 00 00", "camera arm follow");
-    if (!g_armAt) return;
-    unsigned char* st = (unsigned char*)VirtualAlloc(nullptr, 512, MEM_COMMIT | MEM_RESERVE,
-                                                     PAGE_EXECUTE_READWRITE);
-    if (!st) return;
-    unsigned char* w = st;
-    unsigned long long back = (unsigned long long)(g_armAt + ARM_BLOCK);
-    unsigned char* jne;
-    EmitFlagTest(w, &jne);
-    memcpy(w, g_armAt, ARM_BLOCK); w += ARM_BLOCK;                  // the game's own follow
-    EmitJump(w, back);
-    unsigned char* custom = w;
-    *jne = (unsigned char)(custom - (jne + 1));
-    // push rax ; mov rax,&g_armDelta ; movups [rax],xmm2 ; pop rax
-    *w++ = 0x50;
-    void* dp = (void*)g_armDelta;
-    *w++ = 0x48; *w++ = 0xB8; memcpy(w, &dp, 8); w += 8;
-    *w++ = 0x0F; *w++ = 0x11; *w++ = 0x10;
-    *w++ = 0x58;
-    EmitCallC(w, (void*)&PivotArm);
-    EmitJump(w, back);
-    FlushInstructionCache(GetCurrentProcess(), st, 512);
-
-    memcpy(g_armSaved, g_armAt, sizeof(g_armSaved));
-    unsigned char patch[31];
-    memset(patch, 0x90, sizeof(patch));
-    unsigned char* pw = patch;
-    EmitJump(pw, (unsigned long long)st);
-    if (WriteCodeBytes(g_armAt, patch, sizeof(patch))) {
-        g_armHooked = true;
-        if (Log) Log("camera: arm carried with the look-at in first person");
-    }
-}
-
-static void RemoveArmHook() {
-    if (!g_armHooked || !g_armAt) return;
-    WriteCodeBytes(g_armAt, g_armSaved, sizeof(g_armSaved));
-    g_armHooked = false;
 }
 
 // THE STRAFE, AT ITS SOURCE.
@@ -2244,132 +1900,991 @@ static void RemoveLookAimHook() {
     g_lookAimHooked = false;
 }
 
-// THE CAMERA'S POSITION WITHOUT A FRAME OF LAG.
+// THE FIRST PERSON CAMERA.
 //
-// The eye point is placed (PivotLookAt) from his body's rotation BEFORE the
-// camera applies this frame's mouse turn - so the camera's position was always
-// one frame of turning behind the direction it looks, then caught up: the
-// 30-85 mm per-frame position jumps measured while turning and walking, felt
-// as the camera fighting the mouse and micro-teleporting. At the end of the
-// camera update (exe+0x4A0CF9, after the turn is applied and the position
-// written) the head offset is turned to the heading the camera now has, and
-// the whole camera - look point, position, orbit point - moves by that
-// difference. The view direction is untouched; nothing is eased or delayed.
-// Only while his body is locked to the view (not sprinting or rolling).
-static void CamTail(unsigned char* cam) {
-    InterlockedIncrement(&g_tailCalls);
-    if (!g_pivotFromBody) { InterlockedIncrement(&g_tailB1); return; }
-    if (!g_tailOk) { InterlockedIncrement(&g_tailB2); return; }
-    if (!g_bodyLocked) { InterlockedIncrement(&g_tailB3); return; }
-    float* look = (float*)(cam + 0x660);
-    float* pos  = (float*)(cam + 0x670);
-    float vx = look[0] - pos[0], vz = look[2] - pos[2];
-    if (vx * vx + vz * vz < 1e-8f) return;
-    float yawNow = atan2f(vx, vz);
-    float d = WrapAngle(yawNow - g_tailYaw);
-    if (fabsf(d) > 0.35f) { InterlockedIncrement(&g_tailB4); return; }   // not a one-frame turn
-    float c = cosf(d), sn = sinf(d);
-    // Turn the offset about the vertical by d, in the same sense the heading
-    // atan2(x, z) turned.
-    float wx = g_tailW[0], wz = g_tailW[1];
-    float nx = wx * c + wz * sn, nz = -wx * sn + wz * c;
-    float dx = nx - wx, dz = nz - wz;
-    if (dx * dx + dz * dz < 1e-10f) return;
-    float* a650 = (float*)(cam + 0x650);
-    float* a680 = (float*)(cam + 0x680);
-    a650[0] += dx; a650[2] += dz;
-    look[0] += dx; look[2] += dz;
-    pos[0]  += dx; pos[2]  += dz;
-    a680[0] += dx; a680[2] += dz;
-    g_pivPrev[0] += dx; g_pivPrev[2] += dz;           // keep PivotArm's reference in step
-    InterlockedIncrement(&g_tailFixes);
+// The game's follow camera turns the view, and it does that well as long as its
+// arm has a normal length. So the arm keeps its length and the game's own update
+// runs untouched; when it has finished, only the POSITION it produced is
+// replaced, once, with his eyes. The rotation is never written, so nothing here
+// can twist the view, and both his position and the heading used to place the
+// eyes are this frame's, so nothing trails.
+//
+//     operator    ExFollowCameraOperator, update = vtable slot 4
+//     +0x10       final camera matrix: right, up, forward, position (+0x40)
+static const uintptr_t RVA_FOLLOW_SLOT4  = 0x10F4AB8;
+static const uintptr_t RVA_FOLLOW_UPDATE = 0x49AFB0;
+typedef void (*FollowUpdateFn)(unsigned char* op, float dt);
+typedef float* (*WorldMatrixFn)(void* self, float* out);
+static FollowUpdateFn g_followUpdate = nullptr;
+struct V3 { float x, y, z; };
+struct Q4 { float x, y, z, w; };
+static V3 operator+(V3 a, V3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+static V3 operator-(V3 a, V3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+static V3 operator*(V3 a, float k) { return { a.x * k, a.y * k, a.z * k }; }
+static float Dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static V3 Cross(V3 a, V3 b) { return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; }
+static float Length(V3 a) { return sqrtf(Dot(a, a)); }
+static V3 Rotate(Q4 q, V3 v) {
+    V3 u = { q.x, q.y, q.z };
+    V3 t = Cross(u, v) * 2.0f;
+    return v + t * q.w + Cross(u, t);
+}
+static Q4 Multiply(Q4 a, Q4 b) {
+    return { a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+             a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z };
+}
+static Q4 Between(V3 from, V3 to) {                              // the shortest turn from one to the other
+    V3 c = Cross(from, to);
+    float w = Length(from) * Length(to) + Dot(from, to);
+    float n = sqrtf(Dot(c, c) + w * w);
+    if (n < 1e-6f) return { 0, 0, 0, 1 };
+    return { c.x / n, c.y / n, c.z / n, w / n };
 }
 
-static unsigned char* g_tailAt = nullptr;
-static unsigned char  g_tailSaved[18];
-static bool           g_tailHooked = false;
+static Q4 Toward(Q4 a, Q4 b, float t) {                          // part of the way from a to b
+    float side = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0.0f ? -t : t;
+    Q4 q = { a.x * (1 - t) + b.x * side, a.y * (1 - t) + b.y * side, a.z * (1 - t) + b.z * side, a.w * (1 - t) + b.w * side };
+    float n = 1.0f / sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    return { q.x * n, q.y * n, q.z * n, q.w * n };
+}
 
-static void InstallTailHook() {
-    if (g_tailHooked) return;
-    unsigned char* sig = ScanUnique(
-        "66 0F 7F 83 70 06 00 00 EB 0A C7 83 94 07 00 00 00 00 00 00 44 0F 28 9C 24 F0 00 00 00 "
-        "44 0F 28 94 24 00 01 00 00 44 0F 28 8C 24 10 01 00 00", "camera update tail");
-    if (!sig) return;
-    unsigned char* at = sig + 0x14;                      // movaps xmm11,[rsp+0xF0]
-    unsigned char* st = (unsigned char*)VirtualAlloc(nullptr, 256, MEM_COMMIT | MEM_RESERVE,
-                                                     PAGE_EXECUTE_READWRITE);
-    if (!st) return;
-    unsigned char* w = st;
-    EmitCallC(w, (void*)&CamTail);                       // CamTail(rbx)
-    memcpy(w, at, 18); w += 18;                          // the two rsp-relative restores
-    EmitJump(w, (unsigned long long)(at + 18));
-    FlushInstructionCache(GetCurrentProcess(), st, 256);
-    g_tailAt = at;
-    memcpy(g_tailSaved, at, sizeof(g_tailSaved));
-    unsigned char patch[18];
-    memset(patch, 0x90, sizeof(patch));
-    unsigned char* pw = patch;
-    EmitJump(pw, (unsigned long long)st);
-    if (WriteCodeBytes(at, patch, sizeof(patch))) {
-        g_tailHooked = true;
-        if (Log) Log("camera: position re-seated after the turn, no frame of lag");
+
+static bool g_pivotFromBodyLive() { return g_pivotFromBody != 0; }
+
+// THE RIG. How a first person game is put together, on top of a body that was
+// animated for a camera behind him:
+//
+//   1. The EYES ride on where he stands, not on his animated head. Running
+//      drops that head 15 cm and throws it 20 cm forward at every start and
+//      stop; glued to it the view lurched, and trailing it showed his neck.
+//      His ground position goes through a filter with no lag at a steady speed
+//      (it carries a velocity), never more than a few centimeters from the
+//      truth. Only part of the head's rise and fall is kept.
+//   2. The drawn BODY is hung from the eyes: every frame all of it is moved so
+//      the base of his neck sits under and behind them. The neck opening is
+//      then outside the view at every pitch, whatever the animation does.
+//   3. The body is posed BEFORE the camera takes this frame's mouse movement,
+//      so everything drawn is turned with the view once the camera is final.
+//
+// Only what is drawn moves. Attacks, blocks, collisions are the game's own.
+struct Piece { Q4 turn; V3 from, to; };                         // to + turn * (p - from)
+static V3 Apply(const Piece& p, V3 v) { return p.to + Rotate(p.turn, v - p.from); }
+static Q4 YawQ(float a) { return { 0, sinf(a * 0.5f), 0, cosf(a * 0.5f) }; }
+static float Clamp(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+static float Smooth01(float t) { t = Clamp(t, 0, 1); return t * t * (3 - 2 * t); }
+static void Spring(float& x, float& v, float target, float w, float dt) {   // critically damped
+    float e = x - target, t = (v + w * e) * dt, k = expf(-w * dt);
+    v = (v - w * t) * k; x = target + (e + t) * k;
+}
+
+static const float EYE_FORWARD = 0.08f;         // eyes ahead of the point he stands on
+static const float NECK_BACK = 0.10f;           // the neck behind the eyes, looking level
+static float g_headBob = 0.25f, g_swayScale = 1.0f, g_smoothing = 1.0f;
+static bool  g_lateFix = true;
+static float g_rawHead[3] = { 0, 1.6f, 0 };     // his animated head, body space
+
+static bool  g_rigHave = false;
+static V3    g_rigP = { 0, 0, 0 }, g_rigV = { 0, 0, 0 };    // filtered ground position, velocity
+static V3    g_rigOff = { 0, 0, 0 };            // filtered minus true
+static float g_eyeH = 1.6f, g_eyeHV = 0.0f, g_standH = 1.6f, g_bobK = 0.25f, g_busyFor = 0.0f, g_lowPose = 0.0f;
+static float g_neckUnder = 0.19f;               // the neck below the eyes
+static float g_duck = 0.0f;                     // 1: the body is out of the view, in a roll
+static float g_rigWeight = 0.0f;                // 0 in menus, which show him from outside
+static float g_shownYaw = 0.0f;                 // his drawn heading relative to the view
+static volatile LONG g_serial = 1;              // goes up when the camera is final
+static LONG  g_stepped = 0;
+static float g_frameDt = 1.0f / 60.0f;
+static float g_viewYaw = 0.0f, g_yawRate = 0.0f, g_pitchRate = 0.0f;
+static bool  g_viewHave = false;
+static float g_bodyYawNow = 0.0f;
+static V3    g_planEye = { 0, 0, 0 };           // where the body was hung this frame...
+static float g_planYaw = 0.0f, g_planPitch = 0.0f;          // ...and for which view
+static volatile LONG g_lateDone = 0, g_lateSkipped = 0, g_lateOther = 0;
+static float g_lateYawMost = 0.0f, g_mismatchMost = 0.0f;
+static DWORD g_poseThread = 0;
+
+static float g_lastEyePos[3] = { 0, 0, 0 };
+static bool  g_lastEyeHave = false;
+static float g_speedF = 0.0f;
+static volatile LONG g_cameraFrames = 0;
+static float g_viewPitch = 0.0f;        // up is positive, radians
+static ULONGLONG g_eyesPlacedMs = 0;    // when the eyes were last placed
+static float g_armDt = 0.0f;            // this frame's time, used once by the arms
+static volatile bool g_actionFree = false;  // walking, running or standing: no attack, roll or item
+static volatile bool g_inMenu = false;  // the menu shows him from outside
+static float g_menuAhead = 0.0f;
+static float g_downAhead = 0.14f;       // extra step forward looking straight down, meters
+
+static float g_halfView = 0.77f;                // half the vertical field of view, radians
+
+// Where the neck sits from the eyes. Looking down, a head tips forward over its
+// neck, so the neck ends up level with the eyes and behind them. It goes exactly
+// as far back as this field of view needs to keep the rim of its opening out of
+// the picture, so a wider view never uncovers it.
+static const float NECK_RIM = 0.13f, VIEW_MARGIN = 0.12f;
+static float DownPart() { return g_viewPitch < 0.0f ? sinf(-g_viewPitch) : 0.0f; }
+static float NeckUnderLook() { float d = DownPart(); return g_neckUnder + (0.06f - g_neckUnder) * d * d; }
+static float NeckUnder() { return NeckUnderLook() + 0.25f * g_duck; }
+static float NeckBack() {
+    float d = DownPart(), back = NECK_BACK + (g_downAhead + 0.06f) * d * d;
+    float past = Clamp(-g_viewPitch + g_halfView + VIEW_MARGIN - 1.5708f, 0.0f, 1.36f);
+    float need = NECK_RIM + NeckUnder() * tanf(past);
+    if (past > 0.0f && need > back) back = need;
+    return back + 0.9f * g_duck;
+}
+
+// Once a frame, from whichever comes first, the body or the camera.
+static void RigStep(V3 root, float bodyYaw) {
+    LONG serial = g_serial;
+    if (g_stepped == serial && g_rigHave) return;
+    g_stepped = serial;
+    float dt = Clamp(g_frameDt, 0.0005f, 0.1f);
+    g_bodyYawNow = bodyYaw;
+    float raw = g_rawHead[1];
+    V3 miss = root - g_rigP;
+    if (!g_rigHave || Length(miss) > 1.0f) {                    // a load, a warp: start there
+        g_rigP = root; g_rigV = { 0, 0, 0 };
+        if (!g_rigHave) {
+            g_eyeH = raw; g_eyeHV = 0.0f; g_busyFor = 2.0f; g_shownYaw = 0.0f; g_duck = 0.0f;
+            g_lowPose = raw < g_standH * 0.8f ? 1.0f : 0.0f;
+        }
+        g_rigHave = true;
+    } else {
+        // Predict with the carried velocity, then correct both from the miss.
+        auto track = [&](float& p, float& v, float x, float w) {
+            float q = expf(-w * dt);
+            p += v * dt;
+            float r = x - p;
+            p += (1.0f - q * q) * r;
+            v += (1.0f - q) * (1.0f - q) / dt * r;
+        };
+        track(g_rigP.x, g_rigV.x, root.x, 16.0f);
+        track(g_rigP.z, g_rigV.z, root.z, 16.0f);
+        track(g_rigP.y, g_rigV.y, root.y, 14.0f);
+        V3 off = g_rigP - root;
+        float flat = sqrtf(off.x * off.x + off.z * off.z), most = 0.06f * g_smoothing;
+        if (flat > most) { float k = flat > 1e-6f ? most / flat : 0.0f; off.x *= k; off.z *= k; }
+        off.y = Clamp(off.y, -0.10f * g_smoothing, 0.10f * g_smoothing);
+        g_rigP = root + off;
+    }
+    g_rigOff = g_rigP - root;
+
+    bool free = g_actionFree && !g_dodgeLatch;
+    if (free && g_camSpeed < 0.05f && fabsf(raw - g_standH) < 0.25f)
+        g_standH += (raw - g_standH) * (1.0f - expf(-dt * 2.0f));
+    g_busyFor = free ? 0.0f : g_busyFor + dt;
+    // Sitting, lying down, dead: the eyes go all the way with him.
+    float low = g_busyFor > 0.6f && raw < g_standH * 0.8f && !g_dodgeLatch ? 1.0f : 0.0f;
+    g_lowPose += (low - g_lowPose) * (1.0f - expf(-dt * 5.0f));
+    float bob = g_dodgeLatch ? 0.6f : free ? g_headBob : 0.45f;
+    g_bobK += (bob - g_bobK) * (1.0f - expf(-dt * 8.0f));
+    float k = g_bobK + (1.0f - g_bobK) * g_lowPose;
+    Spring(g_eyeH, g_eyeHV, g_standH + (raw - g_standH) * k, 14.0f, dt);
+    static float duckV = 0.0f;
+    Spring(g_duck, duckV, g_dodgeLatch ? 1.0f : 0.0f, g_dodgeLatch ? 20.0f : 10.0f, dt);
+    g_rigWeight += ((g_inMenu ? 0.0f : 1.0f) - g_rigWeight) * (1.0f - expf(-dt * 15.0f));
+    if (g_rigWeight > 0.999f) g_rigWeight = 1.0f;
+    g_menuAhead += ((g_inMenu ? 0.14f : 0.0f) - g_menuAhead) * (1.0f - expf(-dt * 20.0f));
+
+    // His drawn body faces the view. Past a third of a turn away - running back
+    // toward the camera - it is let go, smoothly, instead of being twisted.
+    float rel = WrapAngle(bodyYaw - g_viewYaw);
+    float shown = rel * Smooth01((fabsf(rel) - 1.05f) / 1.05f);
+    g_shownYaw = WrapAngle(g_shownYaw + WrapAngle(shown - g_shownYaw) * (1.0f - expf(-dt * 14.0f)));
+}
+
+static V3 EyeAt(V3 root, float bodyYaw, float viewYaw) {
+    float a = EYE_FORWARD + g_menuAhead;
+    V3 e = root + g_rigOff;
+    e.x += sinf(viewYaw) * a; e.z += cosf(viewYaw) * a; e.y += g_eyeH;
+    if (g_lowPose > 0.001f) {                                   // his head is not over his feet then
+        V3 h = Rotate(YawQ(bodyYaw), { g_rawHead[0], 0, g_rawHead[2] });
+        e.x += h.x * g_lowPose; e.z += h.z * g_lowPose;
+    }
+    return e;
+}
+
+// Everything drawn of him this frame, so it can be turned with the final view.
+static const int DRAWN_MOST = 48;
+static unsigned char* g_drawn[DRAWN_MOST];
+static int   g_drawnN = 0;
+static LONG  g_drawnSerial = 0;
+struct Moved { unsigned char* model; float was[16], mine[16]; };
+static Moved g_moved[DRAWN_MOST];
+static int   g_movedN = 0;
+static SRWLOCK g_rigLock = SRWLOCK_INIT;
+
+static void NoteDrawn(unsigned char* model) {
+    if (g_drawnSerial != g_serial) { g_drawnSerial = g_serial; g_drawnN = 0; }
+    for (int i = 0; i < g_drawnN; i++) if (g_drawn[i] == model) return;
+    if (g_drawnN < DRAWN_MOST) g_drawn[g_drawnN++] = model;
+}
+
+// Remember what the game had there, through any number of changes of ours.
+static void NoteMoved(unsigned char* model, const float* was) {
+    const float* m = (const float*)(model + 0x10);
+    Moved* r = nullptr;
+    for (int i = 0; i < g_movedN; i++) if (g_moved[i].model == model) r = &g_moved[i];
+    if (!r) {
+        if (g_movedN == DRAWN_MOST) { memmove(g_moved, g_moved + 1, sizeof(Moved) * (DRAWN_MOST - 1)); g_movedN--; }
+        r = &g_moved[g_movedN++];
+        r->model = model;
+        memcpy(r->was, was, sizeof(r->was));
+    }
+    memcpy(r->mine, m, sizeof(r->mine));
+}
+
+// Give the game back its own matrix before it uses the model again. If it has
+// already written a new one, that one stands.
+static void GiveBack(unsigned char* model) {
+    for (int i = 0; i < g_movedN; i++) {
+        if (g_moved[i].model != model) continue;
+        float* m = (float*)(model + 0x10);
+        if (memcmp(m, g_moved[i].mine, sizeof(g_moved[i].mine)) == 0) memcpy(m, g_moved[i].was, sizeof(g_moved[i].was));
+        g_moved[i] = g_moved[--g_movedN];
+        return;
     }
 }
 
-static void RemoveTailHook() {
-    if (!g_tailHooked || !g_tailAt) return;
-    WriteCodeBytes(g_tailAt, g_tailSaved, sizeof(g_tailSaved));
-    g_tailHooked = false;
+static const uintptr_t RVA_MODEL_MOVED       = 0xAF5740;     // the game's own "this model moved", ends both updates
+static void ModelMoved(unsigned char* model) {
+    *(model + 0xC0) = 1;
+    ((void (*)(void*))(g_base + RVA_MODEL_MOVED))(model);
 }
 
-static void InstallPivotHook() {
-    if (g_pivotHooked) return;
-    g_pivotAt = ScanUnique(
-        "0F 28 93 10 07 00 00 0F 28 DA 0F 28 C2 0F 28 CA 0F C6 CA 55 0F C6 DA FF "
-        "0F C6 C2 AA 0F 59 8B 20 06 00 00 0F 59 9B 40 06 00 00 0F 59 83 30 06 00 00 "
-        "0F 58 D8 0F C6 D2 00 0F 59 93 10 06 00 00 0F 58 CA 0F 58 D9",
-        "camera look-at from the pivot offset");
-    if (!g_pivotAt) return;
-    unsigned char* st = (unsigned char*)VirtualAlloc(nullptr, 512, MEM_COMMIT | MEM_RESERVE,
+static void TurnWithView(V3 eye, float yaw, float pitch, V3 right) {
+    if (g_drawnSerial != g_serial || !g_lateFix || g_rigWeight < 1.0f || g_drawnN == 0) return;
+    if (GetCurrentThreadId() != g_poseThread) { InterlockedIncrement(&g_lateOther); return; }
+    float dy = WrapAngle(yaw - g_planYaw), dp = (pitch - g_planPitch) * 0.8f;
+    V3 step = eye - g_planEye;
+    if (fabsf(dy) > 0.6f || fabsf(dp) > 0.6f || Length(step) > 0.5f) { InterlockedIncrement(&g_lateSkipped); return; }
+    if (fabsf(dy) > g_lateYawMost) g_lateYawMost = fabsf(dy);
+    if (Length(step) > g_mismatchMost) g_mismatchMost = Length(step);
+    float s = -sinf(dp * 0.5f);
+    Q4 tilt = { right.x * s, right.y * s, right.z * s, cosf(dp * 0.5f) };
+    Piece p = { Multiply(tilt, YawQ(dy)), g_planEye, eye };
+    for (int i = 0; i < g_drawnN; i++) {
+        __try {
+            float* m = (float*)(g_drawn[i] + 0x10);
+            float was[16];
+            memcpy(was, m, sizeof(was));
+            for (int k = 0; k < 3; k++) *(V3*)(m + k * 4) = Rotate(p.turn, *(V3*)(m + k * 4));
+            *(V3*)(m + 12) = Apply(p, *(V3*)(m + 12));
+            NoteMoved(g_drawn[i], was);
+            ModelMoved(g_drawn[i]);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    InterlockedIncrement(&g_lateDone);
+}
+
+// A record of every frame, written out by the configurator's own thread.
+struct FrameRow { float v[26]; };
+static const int ROWS = 4096;
+static FrameRow g_rows[ROWS];
+static volatile LONG g_rowAt = 0;
+static V3 g_planRoot = { 0, 0, 0 };
+static float g_neckSeen[3] = { 0, 0, 0 };
+
+static void PlaceEyes(unsigned char* op, float dt) {
+    void* singleton = *(void**)(g_base + RVA_GAME_SINGLETON);
+    void* player = singleton ? *(void**)((unsigned char*)singleton + OFF_PLAYER_IN_SINGLETON) : nullptr;
+    if (!player) { g_rigHave = false; return; }
+    __declspec(align(16)) float buf[16] = { 0 };
+    const float* body = (*(WorldMatrixFn**)player)[0x138 / sizeof(void*)](player, buf);
+    if (!body) body = buf;
+
+    // Forward from the view's RIGHT row: it stays level at any pitch, so it is
+    // still exact when he looks straight up or down.
+    const float* right = (const float*)(op + 0x10);
+    float len = sqrtf(right[0] * right[0] + right[2] * right[2]);
+    if (!(len > 0.5f && len < 1.5f)) return;
+    float yaw = atan2f(-right[2], right[0]);
+    float pitch = asinf(Clamp(((const float*)(op + 0x30))[1], -1.0f, 1.0f));
+
+    V3 root = { body[12], body[13], body[14] };
+    float bodyYaw = atan2f(body[8], body[10]);
+    if (dt > 0.0f && dt < 0.5f) g_frameDt = dt;
+    bool posedFirst = g_stepped == g_serial && g_drawnSerial == g_serial;
+    RigStep(root, bodyYaw);
+    V3 eye = EyeAt(root, bodyYaw, yaw);
+    V3 was = { op ? ((float*)(op + 0x40))[0] : 0, ((float*)(op + 0x40))[1], ((float*)(op + 0x40))[2] };
+    *(V3*)(op + 0x40) = eye;
+    TurnWithView(eye, yaw, pitch, { right[0] / len, right[1], right[2] / len });
+
+    if (Log) {
+        FrameRow& r = g_rows[(unsigned)g_rowAt % ROWS];
+        float v[26] = { dt, root.x, root.y, root.z, bodyYaw, yaw, pitch, eye.x, eye.y, eye.z,
+                        g_rawHead[0], g_rawHead[1], g_rawHead[2], g_eyeH, g_rigOff.x, g_rigOff.z,
+                        root.x - g_planRoot.x, root.z - g_planRoot.z, g_planYaw, g_shownYaw,
+                        (float)((g_actionFree ? 1 : 0) | (g_dodgeLatch ? 2 : 0) | (g_inMenu ? 4 : 0) | (posedFirst ? 8 : 0) | (g_sprintOn ? 16 : 0)),
+                        (float)g_drawnN, was.x, was.z, g_neckSeen[1], g_neckSeen[2] };
+        memcpy(r.v, v, sizeof(v));
+        InterlockedIncrement(&g_rowAt);
+    }
+
+    if (g_viewHave && dt > 0.0005f) {
+        g_yawRate   = Clamp(WrapAngle(yaw - g_viewYaw) / dt, -12.0f, 12.0f);
+        g_pitchRate = Clamp((pitch - g_viewPitch) / dt, -12.0f, 12.0f);
+    }
+    g_viewYaw = yaw; g_viewPitch = pitch; g_viewHave = true;
+    g_eyesPlacedMs = GetTickCount64();
+    g_armDt = dt;
+
+    // His ground speed, for the sprint test and the walk animation.
+    if (g_lastEyeHave && dt > 0.0005f) {
+        float vx = (body[12] - g_lastEyePos[0]) / dt, vz = (body[14] - g_lastEyePos[2]) / dt;
+        float v = sqrtf(vx * vx + vz * vz);
+        if (v < 30.0f) g_speedF += (v - g_speedF) * (1.0f - expf(-dt * 10.0f));
+        g_camSpeed = g_speedF;
+    }
+    for (int i = 0; i < 3; i++) g_lastEyePos[i] = body[12 + i];
+    g_lastEyeHave = true;
+    InterlockedIncrement(&g_cameraFrames);
+}
+
+static void HangWithoutHands();
+static void FollowUpdate(unsigned char* op, float dt) {
+    g_followUpdate(op, dt);
+    if (!g_pivotFromBody || !g_headHaveF) { g_rigHave = g_lastEyeHave = g_viewHave = false; return; }
+    AcquireSRWLockExclusive(&g_rigLock);
+    __try { HangWithoutHands(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    __try { PlaceEyes(op, dt); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { g_rigHave = false; }
+    InterlockedIncrement(&g_serial);
+    ReleaseSRWLockExclusive(&g_rigLock);
+}
+
+// THE ARMS AND WEAPON, HELD UP IN VIEW.
+//
+// The body is animated for a camera behind him, so his hands sit below the
+// view. ChrAsmModelPoseBone copies his skeleton into the model that is DRAWN,
+// once per armor piece, and the weapon hangs off that model. After the copy both
+// hands are moved together: up, forward, and around his eyes with the view's
+// pitch. His shoulders stay where they are and the elbows bend to reach, so
+// nothing tears and shoulder armor stays out of the view. Both hands always get
+// the same movement, so a two-handed grip and every swing keep their shape.
+// The skeleton that attacks, blocks and collisions use is not touched.
+static const uintptr_t RVA_DRAWN_POSE_SLOT4  = 0x10E1408;
+static const uintptr_t RVA_DRAWN_POSE_UPDATE = 0x343A20;
+static const uintptr_t RVA_HELD_SLOT4        = 0x10E13B8;    // what hangs on the drawn body: weapon, shield, flask
+static const uintptr_t RVA_HELD_UPDATE       = 0x3441F0;
+typedef void* (*PoseUpdateFn)(unsigned char* self, void* a, void* b, void* c);
+static PoseUpdateFn g_poseUpdate = nullptr;
+static PoseUpdateFn g_heldUpdate = nullptr;
+static float g_armUp = 0.24f, g_armAhead = 0.15f, g_armPitch = 0.8f;
+static float g_armWeight = 0.0f;
+// A lifted hand turns with its forearm. The wrist may bend at most this much
+// more than the animation bends it.
+static float g_wristMost = 0.44f;       // radians
+static float g_twoHands = 0.0f;         // 1 while both hands share one grip
+static float g_wristWas = 0.0f, g_wristNow = 0.0f;   // for the log
+// Between actions the hands are kept at least this far under and ahead of his
+// eyes. A swing is left as it was animated.
+static float HOLD_BELOW = 0.24f;
+static const float HOLD_AHEAD = 0.34f, HOLD_MOST = 0.35f, HOLD_RATE = 5.0f;
+static float g_holdUp = 0.0f, g_holdAhead = 0.0f;
+// Running carries the weapon low and pointing behind him, out of view. While he
+// moves, most of the grip he stands with is kept, so what is left of the run is
+// its sway. A hand up near his face is a guard or a drink and is never touched.
+static const float CARRY = 0.85f, GUARD_BELOW = 0.27f, ONE_GRIP = 0.27f;
+static float g_carry = 0.0f, g_standFor = 0.0f;
+// Between actions the weapon is also turned inward about his grip, so its head
+// is in view and not past the edge of it.
+static const float INWARD = 0.24f;
+static float g_inward = 0.0f;
+// The hands trail a turn of the view a little and settle after it.
+static float g_swayYaw = 0.0f, g_swayPitch = 0.0f;
+static bool  g_restHave = false;
+static volatile LONG g_carryFrames = 0;
+static volatile LONG g_armFrames = 0;
+static LONGLONG g_armTicks = 0;
+static const int MAX_BONES = 256;
+struct BoneLink { short parent, child, next, pad[5]; };
+struct Arm { int collar, upper, fore, hand; };
+static const void* g_armSkeleton = nullptr;
+static int  g_armCount = 0;
+static Arm  g_arms[2];
+// Which piece of an arm each bone moves with: 0 none, then for each arm
+// upper arm, forearm, hand (1 2 3 and 4 5 6). Twist bones go with their piece.
+static unsigned char g_armPart[MAX_BONES];
+
+// The arms are the two branches of one bone that carry whole hands (over twenty
+// bones each); nothing else on a human skeleton does. Parents come first.
+static bool FindArmsWith(const unsigned char* skeleton, int count, int leastArm, int leastHand);
+static bool FindArms(const unsigned char* skeleton, int count) {
+    if (skeleton == g_armSkeleton && count == g_armCount) return true;
+    return FindArmsWith(skeleton, count, 20, 10) || FindArmsWith(skeleton, count, 8, 4);
+}
+static bool FindArmsWith(const unsigned char* skeleton, int count, int leastArm, int leastHand) {
+    if (count < 40 || count > MAX_BONES) return false;
+    const BoneLink* link = *(const BoneLink* const*)(skeleton + 0x20);
+    int below[MAX_BONES] = { 0 }, collar[2], found = 0;
+    for (int i = count - 1; i > 0; i--) {
+        if (link[i].parent >= i) return false;
+        if (link[i].parent >= 0) below[link[i].parent] += below[i] + 1;
+    }
+    for (int i = 1; i < count && !found; i++)
+        for (int k = i + 1; k < count && !found && below[i] >= leastArm && link[i].parent >= 0; k++)
+            if (link[k].parent == link[i].parent && below[k] >= leastArm) { collar[0] = i; collar[1] = k; found = 1; }
+    if (!found) return false;
+    auto next = [&](int from) {                                 // the child that carries the hand
+        int best = -1;
+        for (int i = from + 1; i < count; i++)
+            if (link[i].parent == from && (best < 0 || below[i] > below[best])) best = i;
+        return best;
+    };
+    memset(g_armPart, 0, sizeof(g_armPart));
+    for (int a = 0; a < 2; a++) {
+        Arm& m = g_arms[a];
+        m.collar = collar[a]; m.upper = next(collar[a]); if (m.upper < 0) return false; m.fore = next(m.upper); if (m.fore < 0) return false; m.hand = next(m.fore); if (m.hand < 0) return false;
+        if (below[m.hand] < leastHand) return false;
+        for (int i = collar[a] + 1; i < count; i++) {
+            int up = link[i].parent;
+            if (up < 0) continue;
+            unsigned char part = 0;
+            if (i == m.hand || g_armPart[up] == a * 3 + 3) part = 3;
+            else if (i == m.fore || up == m.upper || up == m.fore) part = 2;
+            else if (up == collar[a]) part = 1;
+            if (part) g_armPart[i] = (unsigned char)(a * 3 + part);
+        }
+    }
+    g_armSkeleton = skeleton; g_armCount = count;
+    return true;
+}
+
+struct Grip { V3 at; Q4 turn; };                                // a hand, measured from the eyes
+static Grip g_rest[2];
+
+// Where both hands go: toward the standing grip, up and forward, around the
+// eyes by the view's pitch, then closer to the eyes by `near`. k is how much of
+// all of it to use; none of it is the animation as it was.
+static void PlaceHands(const Grip* now, float k, float nearer, Grip* out) {
+    float half = g_viewPitch * g_armPitch * k * 0.5f;
+    Q4 turn = { -sinf(half), 0, 0, cosf(half) };
+    V3 step = { 0, (g_armUp + g_holdUp) * k, (g_armAhead + g_holdAhead) * k };
+    for (int a = 0; a < 2; a++) {
+        float c = g_carry * k;
+        out[a].at   = Rotate(turn, now[a].at * (1.0f - c) + g_rest[a].at * c + step);
+        out[a].turn = Multiply(turn, Toward(now[a].turn, g_rest[a].turn, c < 0.8f ? c * 1.2f : 0.96f));
+    }
+    float in = g_inward * k * 0.5f;
+    Q4 inward = { 0, -sinf(in), 0, cosf(in) };
+    Q4 sway = Multiply(YawQ(g_swayYaw * k), { -sinf(g_swayPitch * k * 0.5f), 0, 0, cosf(g_swayPitch * k * 0.5f) });
+    V3 grip = (out[0].at + out[1].at) * 0.5f;
+    for (int a = 0; a < 2; a++) {
+        out[a].at   = grip + Rotate(inward, out[a].at - grip);
+        out[a].turn = Multiply(inward, out[a].turn);
+        out[a].at   = Rotate(sway, out[a].at);
+        out[a].turn = Multiply(sway, out[a].turn);
+    }
+    V3 pull = (out[0].at + out[1].at) * (-0.5f * nearer * k);
+    out[0].at = out[0].at + pull;
+    out[1].at = out[1].at + pull;
+}
+
+// Once a frame: learn the standing grip, and ease what depends on time.
+static void EaseArms(const Grip* now, float dt) {
+    if (dt > 0.1f) dt = 0.1f;
+    static float weightV = 0.0f;
+    Spring(g_armWeight, weightV, g_dodgeLatch || g_inMenu ? 0.0f : 1.0f, g_dodgeLatch ? 18.0f : 12.0f, dt);
+    g_armWeight = Clamp(g_armWeight, 0.0f, 1.0f);
+
+    float sf = 1.0f - expf(-dt * 9.0f);
+    g_swayYaw   += (Clamp(-g_yawRate * 0.020f, -0.055f, 0.055f) * g_swayScale - g_swayYaw) * sf;
+    g_swayPitch += (Clamp(-g_pitchRate * 0.016f, -0.045f, 0.045f) * g_swayScale - g_swayPitch) * sf;
+
+    bool still = g_actionFree && !g_dodgeLatch && g_camSpeed < 0.05f;
+    bool guard = now[0].at.y > -GUARD_BELOW || now[1].at.y > -GUARD_BELOW;
+    g_standFor = still && !guard ? g_standFor + dt : 0.0f;
+    if (g_standFor > 0.5f) {
+        float learn = g_carry > 0.05f ? 1.0f - expf(-dt * 5.0f) : 1.0f;      // in use: change it gently
+        for (int a = 0; a < 2; a++) {
+            g_rest[a].at = g_rest[a].at + (now[a].at - g_rest[a].at) * learn;
+            g_rest[a].turn = Toward(g_rest[a].turn, now[a].turn, learn);
+        }
+        g_restHave = true;
+    }
+    // One hand on the weapon or two: a grip learned with the other is no use.
+    bool same = (Length(now[0].at - now[1].at) < ONE_GRIP) == (Length(g_rest[0].at - g_rest[1].at) < ONE_GRIP);
+    bool carry = g_restHave && same && !guard && g_actionFree && !g_dodgeLatch && g_armUp > 0.0f;
+    // A roll takes the arms out of the view as they are; an attack lets go of the
+    // steady grip quickly, but not all in one frame.
+    static float carryV = 0.0f, inwardV = 0.0f;
+    if (!g_dodgeLatch) { Spring(g_carry, carryV, carry ? CARRY : 0.0f, carry ? 12.0f : 26.0f, dt); g_carry = Clamp(g_carry, 0.0f, CARRY); }
+    if (carry) InterlockedIncrement(&g_carryFrames);
+    bool settle = g_actionFree && !guard && !g_dodgeLatch && g_armUp > 0.0f;
+    if (!g_dodgeLatch) Spring(g_inward, inwardV, settle ? INWARD : 0.0f, settle ? 9.0f : 24.0f, dt);
+
+    V3 mid = (now[0].at + now[1].at) * (0.5f * (1.0f - g_carry)) + (g_rest[0].at + g_rest[1].at) * (0.5f * g_carry);
+    bool hold = g_actionFree && g_armUp > 0.0f;
+    float up = -HOLD_BELOW - (mid.y + g_armUp), ahead = HOLD_AHEAD - (mid.z + g_armAhead);
+    up    = !hold || up < 0.0f ? 0.0f : up > HOLD_MOST ? HOLD_MOST : up;
+    ahead = !hold || ahead < 0.0f ? 0.0f : ahead > HOLD_MOST ? HOLD_MOST : ahead;
+    float two = Length(now[0].at - now[1].at) < ONE_GRIP ? 1.0f : 0.0f;
+    g_twoHands += (two - g_twoHands) * (1.0f - expf(-dt * 12.0f));
+    float f = 1.0f - expf(-dt * HOLD_RATE);
+    g_holdUp += (up - g_holdUp) * f;
+    g_holdAhead += (ahead - g_holdAhead) * f;
+}
+
+// What was done to each hand this frame, in his own space, for what it holds.
+static Piece g_handPiece[2];
+static bool  g_handMoved = false;
+static V3    g_bodyAxis[4];                                     // right, up, forward, position
+static volatile LONG g_heldFrames = 0;
+static float g_heldGap = 0.0f;
+
+// The game's own "standing in a menu" flag: [[player+0xB8]+0x4CB].
+static bool InMenu() {
+    static bool was = false;
+    bool now = false;
+    __try {
+        void* player = PlayerObject();
+        unsigned char* chr = player ? *(unsigned char**)((unsigned char*)player + 0xB8) : nullptr;
+        now = chr && chr[0x4CB] == 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { now = false; }
+    if (now != was && Log) Log("menu: %s", now ? "open - head shown, arms at rest" : "closed");
+    was = now;
+    return now;
+}
+
+static bool IsPlayers(unsigned char* self) {
+    void* singleton = *(void**)(g_base + RVA_GAME_SINGLETON);
+    void* player = singleton ? *(void**)((unsigned char*)singleton + OFF_PLAYER_IN_SINGLETON) : nullptr;
+    void* whose = *(void**)(self + 0x08);
+    return player && whose && (whose == player || whose == (void*)g_probeOwner || whose == (void*)g_surveyObject);
+}
+
+// WHY THE ARMS DID NOT MOVE. Each distinct drawn body is described once.
+static void ArmReport(unsigned char* self, const char* why) {
+    static void* seen[40]; static char seenWhy[40]; static int n = 0, others = 0;
+    if (!Log || n >= 40) return;
+    for (int i = 0; i < n; i++) if (seen[i] == self && seenWhy[i] == why[0]) return;
+    if (why[0] == 'o' && ++others > 12) { others = 12; return; }
+    seen[n] = self; seenWhy[n++] = why[0];
+    __try {
+        void** q = (void**)self;
+        Log("armdiag %s: body %p +08 %p +10 %p +18 %p +20 %p +28 %p | player %p owner %p chr %p | pivot %d head %d eyes %llu ms",
+            why, (void*)self, q[1], q[2], q[3], q[4], q[5], PlayerObject(), g_probeOwner, g_surveyObject,
+            (int)g_pivotFromBody, (int)g_headHaveF, GetTickCount64() - g_eyesPlacedMs);
+        unsigned char* pose = *(unsigned char**)(self + 0x18) + 0x70;
+        const unsigned char* sk = *(const unsigned char**)(pose + 0x08);
+        int count = *(const int*)(pose + 0x10);
+        float* bone = *(float**)(pose + 0x28);
+        Log("armdiag   skeleton %p bones %d pose %p", (const void*)sk, count, (void*)bone);
+        if (!sk || count < 1 || count > 400) return;
+        const BoneLink* link = *(const BoneLink* const*)(sk + 0x20);
+        for (int i = 0; i < count; i += 6) {
+            char line[400]; int at = 0;
+            for (int k = i; k < i + 6 && k < count; k++)
+                at += sprintf(line + at, " %d<%d(%.2f %.2f %.2f)", k, (int)link[k].parent,
+                              bone ? bone[k * 12] : 0.0f, bone ? bone[k * 12 + 1] : 0.0f, bone ? bone[k * 12 + 2] : 0.0f);
+            Log("armdiag  %s", line);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("armdiag   (unreadable)"); }
+}
+
+// THE DRAWN BODY.
+//
+// He is drawn as several models - boots, trousers, chest, gloves, hair - each
+// with its own copy of the bones it needs. The one with both hands is solved;
+// every other one follows it bone for bone, so a sleeve goes with its arm.
+static Piece g_piece[7];                                        // what each part of an arm did
+static bool  g_armsOn = false;
+static float g_reachK = 1.0f, g_reachNear = 0.0f;
+static Piece g_hang;                                            // the whole body, hung from the eyes
+static LONG  g_bodySerial = 0;
+static unsigned char* g_waiting[DRAWN_MOST];                    // models that came before the hands
+static int   g_waitingN = 0;
+static unsigned char* g_waitingHeld[DRAWN_MOST];
+static int   g_waitingHeldN = 0;
+static LONG  g_waitingSerial = 0;
+static float g_was[MAX_BONES * 12];                             // the solved model's bones before
+static int   g_wasN = 0;
+struct PartMap { const void* skeleton; int count; const void* of; unsigned char part[MAX_BONES]; };
+static PartMap g_maps[32];
+static int   g_mapN = 0;
+static volatile LONG g_piecesMoved = 0, g_mapped = 0, g_noHands = 0;
+
+static bool SolveArms(float* bone, int count, V3 neck) {
+    auto at = [&](int i) { return *(V3*)(bone + i * 12); };
+    // Measured from the neck the arms hang on. Where the hands go is set by the
+    // eyes, which stand further ahead of the neck the more he looks down.
+    V3 eye0 = neck + V3{ 0, g_neckUnder, NECK_BACK };
+    Grip now[2], to[2];
+    for (int a = 0; a < 2; a++) now[a] = { at(g_arms[a].hand) - eye0, *(Q4*)(bone + g_arms[a].hand * 12 + 4) };
+    if (g_armDt > 0.0f) { EaseArms(now, g_armDt); g_armDt = 0.0f; }    // on the first piece of armor
+    if (g_armWeight < 0.005f) return false;
+    V3 eye = eye0 + (neck + Rotate(YawQ(-g_shownYaw), { 0, NeckUnder(), NeckBack() }) - eye0) * g_armWeight;
+    float upperLen[2], foreLen[2];
+    for (int a = 0; a < 2; a++) {
+        upperLen[a] = Length(at(g_arms[a].fore) - at(g_arms[a].upper));
+        foreLen[a]  = Length(at(g_arms[a].hand) - at(g_arms[a].fore));
+        if (upperLen[a] < 0.05f || foreLen[a] < 0.05f) return false;
+    }
+    // Both hands move as one, so a weapon held in two stays in both. Out of
+    // reach they come closer to the eyes first, which keeps them where they are
+    // in the view; only past that is less of the movement used.
+    auto fits = [&](float k, float nearer) {
+        PlaceHands(now, k, nearer, to);
+        for (int a = 0; a < 2; a++) {
+            float d = Length(eye + to[a].at - at(g_arms[a].upper));
+            if (d > (upperLen[a] + foreLen[a]) * 0.985f || d < fabsf(upperLen[a] - foreLen[a]) + 0.12f) return false;
+        }
+        return true;
+    };
+    float k = 1.0f, nearer = 0.0f;
+    if (!fits(1.0f, 0.0f)) {
+        const float MOST = 0.4f;
+        bool enough = fits(1.0f, MOST);
+        float good = enough ? MOST : 0.0f, bad = enough ? 0.0f : 1.0f;
+        for (int i = 0; i < 8; i++) {
+            float mid = (good + bad) * 0.5f;
+            if (enough ? fits(1.0f, mid) : fits(mid, MOST)) good = mid; else bad = mid;
+        }
+        if (enough) nearer = good; else { k = good; nearer = MOST; }
+    }
+    // The answer can switch from one frame to the next when he tumbles; the hands
+    // glide to it, and are kept within reach of the shoulders on the way.
+    static LONG easedAt = 0;
+    if (easedAt != g_serial) {
+        bool fresh = g_serial - easedAt > 10;
+        easedAt = g_serial;
+        float f = fresh ? 1.0f : 1.0f - expf(-g_frameDt * 14.0f);
+        g_reachK += (k - g_reachK) * f;
+        g_reachNear += (nearer - g_reachNear) * f;
+    }
+    PlaceHands(now, g_reachK * g_armWeight, g_reachNear, to);
+    for (int pass = 0; pass < 3; pass++) {
+        V3 pull[2] = { { 0, 0, 0 }, { 0, 0, 0 } };
+        for (int a = 0; a < 2; a++) {
+            V3 r = eye + to[a].at - at(g_arms[a].upper);
+            float d = Length(r), most = (upperLen[a] + foreLen[a]) * 0.985f, least = fabsf(upperLen[a] - foreLen[a]) + 0.12f;
+            if (d > most) pull[a] = r * (most / d - 1.0f);
+            else if (d < least && d > 1e-4f) pull[a] = r * (least / d - 1.0f);
+        }
+        for (int a = 0; a < 2; a++) to[a].at = to[a].at + pull[a] + pull[1 - a] * (g_twoHands * (pass < 2 ? 0.5f : 0.0f));
+    }
+    static bool told = false;
+    if (!told && g_standFor > 1.5f && Log) {
+        told = true;
+        for (int a = 0; a < 2; a++) {
+            V3 u = at(g_arms[a].upper), f = at(g_arms[a].fore), h = at(g_arms[a].hand); Q4 q = now[a].turn;
+            Log("stand arm %d: shoulder %.3f %.3f %.3f elbow %.3f %.3f %.3f wrist %.3f %.3f %.3f turn %.3f %.3f %.3f %.3f eye %.3f %.3f",
+                a, u.x, u.y, u.z, f.x, f.y, f.z, h.x, h.y, h.z, q.x, q.y, q.z, q.w, eye.y, eye.z);
+            for (int i = g_arms[a].hand + 1; i < count; i++)
+                if (g_armPart[i] == a * 3 + 3) { V3 p = at(i) - h; Log("stand   bone %d %.3f %.3f %.3f", i, p.x, p.y, p.z); }
+        }
+    }
+
+    // Where the elbow goes for a wrist at `hand`; false when out of reach.
+    auto bendArm = [&](int a, V3 hand, V3* out) {
+        V3 shoulder = at(g_arms[a].upper), elbow = at(g_arms[a].fore);
+        V3 reach = hand - shoulder;
+        float d = Length(reach);
+        if (d > (upperLen[a] + foreLen[a]) * 0.995f || d < fabsf(upperLen[a] - foreLen[a]) + 0.05f) return false;
+        V3 dir = reach * (1.0f / d);
+        V3 bend = elbow - shoulder;
+        bend = bend - dir * Dot(bend, dir);                     // the elbow keeps the side it bends to
+        float bl = Length(bend);
+        if (bl < 0.01f) { bend = V3{ 0, -1, 0 } - dir * -dir.y; bl = Length(bend); if (bl < 0.01f) return false; }
+        float along = (upperLen[a] * upperLen[a] - foreLen[a] * foreLen[a] + d * d) / (2.0f * d);
+        float side2 = upperLen[a] * upperLen[a] - along * along;
+        *out = shoulder + dir * along + bend * ((side2 > 0.0f ? sqrtf(side2) : 0.0f) / bl);
+        return true;
+    };
+    V3 newElbow[2];
+    for (int a = 0; a < 2; a++) if (!bendArm(a, eye + to[a].at, &newElbow[a])) return false;
+
+    // THE WRISTS. Lifting a hanging arm swings the forearm from down to forward.
+    // A hand that kept its own angle would be left pointing at the ground on a
+    // wrist folded in half, so it turns with the forearm, all but g_wristMost of
+    // the way. Hands sharing one grip turn together around the grip.
+    Q4 fix[2];
+    for (int a = 0; a < 2; a++) {
+        Q4 fore = Between(at(g_arms[a].hand) - at(g_arms[a].fore), eye + to[a].at - newElbow[a]);
+        Q4 was = Multiply(to[a].turn, { -now[a].turn.x, -now[a].turn.y, -now[a].turn.z, now[a].turn.w });
+        Q4 e = Multiply(fore, { -was.x, -was.y, -was.z, was.w });
+        if (e.w < 0.0f) e = { -e.x, -e.y, -e.z, -e.w };
+        float s = sqrtf(e.x * e.x + e.y * e.y + e.z * e.z);
+        float angle = 2.0f * atan2f(s, e.w);
+        // Looking up or down, the wrist takes part of the tilt, so the weapon follows the view.
+        float most = g_wristMost + fabsf(g_viewPitch) * g_armPitch * 0.5f;
+        float use = angle > most ? angle - most : 0.0f;
+        if (a == 1) { g_wristWas = angle; g_wristNow = angle - use; }
+        float half = use * 0.5f, m = s > 1e-5f ? sinf(half) / s : 0.0f;
+        fix[a] = { e.x * m, e.y * m, e.z * m, cosf(half) };
+    }
+    if (g_twoHands > 0.01f) {
+        Q4 both = Toward(fix[0], fix[1], 0.5f);
+        fix[0] = Toward(fix[0], both, g_twoHands);
+        fix[1] = Toward(fix[1], both, g_twoHands);
+        V3 grip = (to[0].at + to[1].at) * 0.5f;
+        for (float part = g_twoHands; part > 0.05f; part *= 0.5f) {
+            Q4 q = Toward({ 0, 0, 0, 1 }, both, part);
+            V3 h0 = grip + Rotate(q, to[0].at - grip), h1 = grip + Rotate(q, to[1].at - grip), e0, e1;
+            if (!bendArm(0, eye + h0, &e0) || !bendArm(1, eye + h1, &e1)) continue;
+            to[0].at = h0; to[1].at = h1; newElbow[0] = e0; newElbow[1] = e1;
+            break;
+        }
+    }
+    for (int a = 0; a < 2; a++) to[a].turn = Multiply(fix[a], to[a].turn);
+
+    Piece* piece = g_piece;
+    for (int a = 0; a < 2; a++) {
+        V3 shoulder = at(g_arms[a].upper), elbow = at(g_arms[a].fore), wrist = at(g_arms[a].hand);
+        V3 hand = eye + to[a].at;
+        piece[a * 3 + 1] = { Between(elbow - shoulder, newElbow[a] - shoulder), shoulder, shoulder };
+        piece[a * 3 + 2] = { Between(wrist - elbow, hand - newElbow[a]), elbow, newElbow[a] };
+        piece[a * 3 + 3] = { Multiply(to[a].turn, { -now[a].turn.x, -now[a].turn.y, -now[a].turn.z, now[a].turn.w }), wrist, hand };
+    }
+    return true;
+}
+
+static const unsigned char* PartsOf(const unsigned char* skeleton, int count, const float* bone) {
+    for (int i = 0; i < g_mapN; i++)
+        if (g_maps[i].skeleton == skeleton && g_maps[i].count == count && g_maps[i].of == g_armSkeleton) return g_maps[i].part;
+    if (!g_wasN) return nullptr;
+    static int turn = 0;
+    PartMap& m = g_maps[g_mapN < 32 ? g_mapN++ : turn++ % 32];
+    m.skeleton = skeleton; m.count = count; m.of = g_armSkeleton;
+    const BoneLink* link = *(const BoneLink* const*)(skeleton + 0x20);
+    int same = 0;
+    for (int i = 0; i < count; i++) {
+        V3 p = *(const V3*)(bone + i * 12);
+        float best = 1e9f; int with = -1;
+        for (int k = 0; k < g_wasN; k++) {
+            float d = Length(p - *(const V3*)(g_was + k * 12));
+            if (!(d < 0.004f)) continue;
+            const float *a = bone + i * 12 + 4, *q = g_was + k * 12 + 4;
+            float turned = 1.0f - fabsf(a[0] * q[0] + a[1] * q[1] + a[2] * q[2] + a[3] * q[3]);
+            if (d + turned < best) { best = d + turned; with = k; }
+        }
+        int up = link[i].parent;
+        m.part[i] = with >= 0 ? g_armPart[with] : up >= 0 && up < i ? m.part[up] : 0;
+        if (m.part[i]) same++;
+    }
+    InterlockedIncrement(&g_mapped);
+    if (Log) Log("body: a model of %d bones follows, %d of them with the arms", count, same);
+    return m.part;
+}
+
+static void MovePieces(unsigned char* self, bool solved) {
+    unsigned char* model = *(unsigned char**)(self + 0x18);
+    unsigned char* pose = model + 0x70;
+    const unsigned char* skeleton = *(const unsigned char**)(pose + 0x08);
+    int count = *(const int*)(pose + 0x10);
+    float* bone = *(float**)(pose + 0x28);
+    if (!skeleton || !bone || count < 1 || count > MAX_BONES) return;
+    const unsigned char* part = solved ? g_armPart : PartsOf(skeleton, count, bone);
+    for (int i = 0; i < count; i++) {
+        V3& p = *(V3*)(bone + i * 12);
+        Q4& r = *(Q4*)(bone + i * 12 + 4);
+        if (p.x != p.x || p.y != p.y || p.z != p.z) continue;   // the hidden head
+        if (g_armsOn && part && part[i]) { const Piece& q = g_piece[part[i]]; p = Apply(q, p); r = Multiply(q.turn, r); }
+        p = Apply(g_hang, p);
+        r = Multiply(g_hang.turn, r);
+    }
+    NoteDrawn(model);
+    InterlockedIncrement(&g_piecesMoved);
+}
+
+// The game hangs a weapon on the animated hand, not on the drawn one, so it is
+// moved with the hand that holds it. What is not in a hand - on his back, at
+// his belt - goes with his body.
+static void MoveHeld(unsigned char* self) {
+    unsigned char* model = *(unsigned char**)(self + 0x18);
+    float* m = (float*)(model + 0x10);
+    auto into = [](V3 v) { return V3{ Dot(v, g_bodyAxis[0]), Dot(v, g_bodyAxis[1]), Dot(v, g_bodyAxis[2]) }; };
+    auto back = [](V3 v) { return g_bodyAxis[0] * v.x + g_bodyAxis[1] * v.y + g_bodyAxis[2] * v.z; };
+    V3 at = into(*(V3*)(m + 12) - g_bodyAxis[3]);
+    if (!(Length(at) < 6.0f)) return;
+    Piece none = { { 0, 0, 0, 1 }, at, at };
+    const Piece* p = &none;
+    if (g_armsOn) {
+        float d0 = Length(at - g_handPiece[0].from), d1 = Length(at - g_handPiece[1].from);
+        float gap = d1 < d0 ? d1 : d0;
+        if (gap < 0.14f) { p = &g_handPiece[d1 < d0 ? 1 : 0]; g_heldGap = gap; InterlockedIncrement(&g_heldFrames); }
+    }
+    float was[16];
+    memcpy(was, m, sizeof(was));
+    Q4 turn = Multiply(g_hang.turn, p->turn);
+    for (int i = 0; i < 3; i++) *(V3*)(m + i * 4) = back(Rotate(turn, into(*(V3*)(m + i * 4))));
+    *(V3*)(m + 12) = g_bodyAxis[3] + back(Apply(g_hang, Apply(*p, at)));
+    NoteMoved(model, was);
+    ModelMoved(model);
+    NoteDrawn(model);
+}
+
+static bool RigLive() {
+    return g_pivotFromBody && g_headHaveF && g_viewHave && GetTickCount64() - g_eyesPlacedMs <= 150;
+}
+
+// Hang the body: his neck, wherever the animation put it, goes under the eyes.
+static void Hang(V3 neck) {
+    V3 root = g_bodyAxis[3];
+    float bodyYaw = atan2f(g_bodyAxis[2].x, g_bodyAxis[2].z);
+    V3 eye = EyeAt(root, bodyYaw, g_viewYaw);
+    g_planRoot = root; g_planEye = eye; g_planYaw = g_viewYaw; g_planPitch = g_viewPitch;
+    float heading = g_viewYaw + g_shownYaw;
+    V3 goal = eye + Rotate(YawQ(g_viewYaw), { 0, -NeckUnder(), -NeckBack() }) - root;    // behind the VIEW, whichever way he faces
+    V3 into = { Dot(goal, g_bodyAxis[0]), Dot(goal, g_bodyAxis[1]), Dot(goal, g_bodyAxis[2]) };
+    g_hang = { YawQ(WrapAngle(heading - bodyYaw) * g_rigWeight), neck, neck + (into - neck) * g_rigWeight };
+    g_neckSeen[0] = neck.x; g_neckSeen[1] = neck.y; g_neckSeen[2] = neck.z;
+}
+
+static void TakeAxes(unsigned char* self) {
+    const float* world = (const float*)(*(unsigned char**)(self + 0x18) + 0x10);
+    for (int i = 0; i < 4; i++) g_bodyAxis[i] = *(const V3*)(world + i * 4);
+    RigStep(g_bodyAxis[3], atan2f(g_bodyAxis[2].x, g_bodyAxis[2].z));
+}
+
+static void Release() {                                         // the models that were waiting
+    if (g_waitingSerial == g_serial) {
+        for (int i = 0; i < g_waitingN; i++) { __try { MovePieces(g_waiting[i], false); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+        for (int i = 0; i < g_waitingHeldN; i++) { __try { MoveHeld(g_waitingHeld[i]); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+    }
+    g_waitingN = g_waitingHeldN = 0;
+}
+
+static void Wait(unsigned char* self, bool held) {
+    if (g_waitingSerial != g_serial) { g_waitingSerial = g_serial; g_waitingN = g_waitingHeldN = 0; }
+    if (held) { if (g_waitingHeldN < DRAWN_MOST) g_waitingHeld[g_waitingHeldN++] = self; }
+    else if (g_waitingN < DRAWN_MOST) g_waiting[g_waitingN++] = self;
+}
+
+static void DrawnPose(unsigned char* self) {
+    if (!IsPlayers(self)) return;
+    if (!RigLive()) { g_armWeight = g_carry = 0.0f; g_armsOn = g_handMoved = false; return; }
+    g_poseThread = GetCurrentThreadId();
+    unsigned char* pose = *(unsigned char**)(self + 0x18) + 0x70;
+    const unsigned char* skeleton = *(const unsigned char**)(pose + 0x08);
+    int count = *(const int*)(pose + 0x10);
+    float* bone = *(float**)(pose + 0x28);                      // position, rotation, scale
+    if (!skeleton || !bone) return;
+    if (g_bodySerial == g_serial) { MovePieces(self, false); return; }
+    if (!FindArms(skeleton, count)) { Wait(self, false); return; }
+
+    TakeAxes(self);
+    V3 neck = (*(V3*)(bone + g_arms[0].collar * 12) + *(V3*)(bone + g_arms[1].collar * 12)) * 0.5f;
+    if (g_actionFree && !g_dodgeLatch && g_camSpeed < 0.05f) {
+        float under = Clamp(g_standH - neck.y, 0.14f, 0.28f);
+        g_neckUnder += (under - g_neckUnder) * (1.0f - expf(-g_frameDt * 2.0f));
+    }
+    memcpy(g_was, bone, count * 12 * sizeof(float)); g_wasN = count;
+    Hang(neck);
+    g_armsOn = SolveArms(bone, count, neck);
+    if (g_armsOn) {
+        for (int a = 0; a < 2; a++) g_handPiece[a] = g_piece[a * 3 + 3];
+        InterlockedIncrement(&g_armFrames);
+    }
+    g_handMoved = true;
+    g_bodySerial = g_serial;
+    MovePieces(self, true);
+    Release();
+}
+
+// No model with hands this frame (an odd costume): hang the rest by the head.
+static void HangWithoutHands() {
+    if (g_waitingSerial != g_serial || g_bodySerial == g_serial || !g_waitingN || !RigLive()) return;
+    TakeAxes(g_waiting[0]);
+    g_armsOn = false;
+    Hang({ g_rawHead[0], g_rawHead[1] - g_neckUnder, g_rawHead[2] });
+    InterlockedIncrement(&g_noHands);
+    Release();
+}
+
+static void* HeldUpdate(unsigned char* self, void* a, void* b, void* c) {
+    AcquireSRWLockExclusive(&g_rigLock);
+    __try { if (g_movedN) GiveBack(*(unsigned char**)(self + 0x18)); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    ReleaseSRWLockExclusive(&g_rigLock);
+    void* r = g_heldUpdate(self, a, b, c);
+    if (g_pivotFromBody) {
+        AcquireSRWLockExclusive(&g_rigLock);
+        __try {
+            if (IsPlayers(self) && RigLive()) { if (g_bodySerial == g_serial) MoveHeld(self); else Wait(self, true); }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        ReleaseSRWLockExclusive(&g_rigLock);
+    }
+    return r;
+}
+
+static void* PoseUpdate(unsigned char* self, void* a, void* b, void* c) {
+    AcquireSRWLockExclusive(&g_rigLock);
+    __try { if (g_movedN) GiveBack(*(unsigned char**)(self + 0x18)); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    ReleaseSRWLockExclusive(&g_rigLock);
+    void* r = g_poseUpdate(self, a, b, c);
+    if (g_pivotFromBody) {
+        LARGE_INTEGER t0, t1;
+        QueryPerformanceCounter(&t0);
+        AcquireSRWLockExclusive(&g_rigLock);
+        __try { DrawnPose(self); } __except (EXCEPTION_EXECUTE_HANDLER) { ArmReport(self, "crashed"); }
+        ReleaseSRWLockExclusive(&g_rigLock);
+        QueryPerformanceCounter(&t1);
+        g_armTicks += t1.QuadPart - t0.QuadPart;
+    }
+    return r;
+}
+
+static void SwapSlot(uintptr_t slotRva, uintptr_t expectRva, void* mine, void** original, const char* what) {
+    void** slot = (void**)(g_base + slotRva);
+    __try {
+        if (*slot != (void*)(g_base + expectRva)) {
+            if (Log) Log("%s: not where expected - NOT hooked", what);
+            return;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    *original = *slot;
+    if (!WriteCodeBytes(slot, &mine, sizeof(mine))) { *original = nullptr; return; }
+    if (Log) Log("%s: hooked", what);
+}
+
+static void RestoreSlot(uintptr_t slotRva, void* mine, void* original) {
+    void** slot = (void**)(g_base + slotRva);
+    if (original && *slot == mine) WriteCodeBytes(slot, &original, sizeof(original));
+}
+
+// Near a wall the game swings the third person arm away from it (exe+0x4A0340),
+// which turns the view by itself. That step runs only when the arm is blocked
+// (+0x790), so in first person the flag is cleared on the way in and the step
+// takes its own "nothing in the way" path.
+static unsigned char* g_wallAt = nullptr;
+static unsigned char  g_wallSaved[16];
+
+static void InstallCamera() {
+    SwapSlot(RVA_FOLLOW_SLOT4, RVA_FOLLOW_UPDATE, (void*)&FollowUpdate, (void**)&g_followUpdate, "camera: eyes");
+    SwapSlot(RVA_DRAWN_POSE_SLOT4, RVA_DRAWN_POSE_UPDATE, (void*)&PoseUpdate, (void**)&g_poseUpdate, "arms: drawn pose");
+    SwapSlot(RVA_HELD_SLOT4, RVA_HELD_UPDATE, (void*)&HeldUpdate, (void**)&g_heldUpdate, "arms: held weapon");
+
+    unsigned char* at = ScanUnique(
+        "40 55 53 57 48 8D 6C 24 B0 48 81 EC 50 01 00 00 80 B9 90 07 00 00 00", "camera wall step");
+    if (!at) return;
+    unsigned char* st = (unsigned char*)VirtualAlloc(nullptr, 128, MEM_COMMIT | MEM_RESERVE,
                                                      PAGE_EXECUTE_READWRITE);
     if (!st) return;
     unsigned char* w = st;
-    unsigned long long back = (unsigned long long)(g_pivotAt + PIVOT_BLOCK);
-    // (No probe call here any more: it ran in third person too and called the
-    // character's facing getter from inside the camera update - not a call
-    // the game makes there - and third person got janky with it in.)
-    void* flag = (void*)&g_pivotFromBody;
-    *w++ = 0x50;                                   // push rax
-    *w++ = 0x48; *w++ = 0xB8; memcpy(w, &flag, 8); w += 8;   // mov rax, &flag
-    *w++ = 0x80; *w++ = 0x38; *w++ = 0x00;         // cmp byte [rax], 0
-    *w++ = 0x58;                                   // pop rax
-    *w++ = 0x75; unsigned char* jne = w++;         // jne body
-    memcpy(w, g_pivotAt, PIVOT_BLOCK); w += PIVOT_BLOCK;     // the original math
-    EmitJump(w, back);
+    unsigned char* jne;
+    EmitFlagTest(w, &jne);
+    *w++ = 0xEB; *w++ = 0x07;                                   // third person: skip the clear
     *jne = (unsigned char)(w - (jne + 1));
-    // PivotLookAt(rbx) rewrites +0x650 as his position + the head's offset +
-    // the eye step; then movaps xmm3,[rbx+0x650] makes it the look-at too.
-    EmitCallC(w, (void*)&PivotLookAt);
-    const unsigned char fromBody[] = { 0x0F, 0x28, 0x9B, 0x50, 0x06, 0x00, 0x00 };
-    memcpy(w, fromBody, sizeof(fromBody)); w += sizeof(fromBody);
-    EmitJump(w, back);
-    FlushInstructionCache(GetCurrentProcess(), st, 512);
-
-    memcpy(g_pivotSaved, g_pivotAt, sizeof(g_pivotSaved));
+    const unsigned char clear[] = { 0xC6, 0x81, 0x90, 0x07, 0, 0, 0 };   // mov byte [rcx+0x790],0
+    memcpy(w, clear, sizeof(clear)); w += sizeof(clear);
+    memcpy(w, at, 16); w += 16;
+    EmitJump(w, (unsigned long long)(at + 16));
+    FlushInstructionCache(GetCurrentProcess(), st, 128);
+    memcpy(g_wallSaved, at, sizeof(g_wallSaved));
     unsigned char patch[16];
     unsigned char* pw = patch;
     EmitJump(pw, (unsigned long long)st);
     *pw++ = 0x90; *pw++ = 0x90;
-    if (WriteCodeBytes(g_pivotAt, patch, sizeof(patch))) {
-        g_pivotHooked = true;
-        if (Log) Log("camera: look-at follows the pivot offset in first person");
-    }
+    if (WriteCodeBytes(at, patch, sizeof(patch))) g_wallAt = at;
 }
 
-static void RemovePivotHook() {
-    if (!g_pivotHooked || !g_pivotAt) return;
-    WriteCodeBytes(g_pivotAt, g_pivotSaved, sizeof(g_pivotSaved));
-    g_pivotHooked = false;
+static void RemoveCamera() {
+    if (g_wallAt) { WriteCodeBytes(g_wallAt, g_wallSaved, sizeof(g_wallSaved)); g_wallAt = nullptr; }
+    RestoreSlot(RVA_HELD_SLOT4, (void*)&HeldUpdate, (void*)g_heldUpdate);
+    RestoreSlot(RVA_DRAWN_POSE_SLOT4, (void*)&PoseUpdate, (void*)g_poseUpdate);
+    RestoreSlot(RVA_FOLLOW_SLOT4, (void*)&FollowUpdate, (void*)g_followUpdate);
 }
 
 static void DriveHeadCamera(void* owner, float dt) {
@@ -2395,27 +2910,7 @@ static void DriveHeadCamera(void* owner, float dt) {
         return;
     }
     float target = y + g_headBias;
-    // SIDEWAYS: never. FORWARD: only his lean, slowly.
-    //
-    // The head's side-to-side position sways with every step of the walk
-    // cycles, and the game's own head look-at turns the head toward wherever
-    // the view points, which moves the eye point every time the view turns.
-    // Following either put that motion into the camera - and against a
-    // camera that sways, the body looks like it jerks. Measured: his position
-    // advances evenly every frame (2-3 cm at 144 fps, no stalls) in first
-    // person exactly as in third person, so the motion was never his body's.
-    // The lean into a run (+0.13 to +0.17 m, more at a sprint) is kept. At
-    // 1.5/s it arrived too late: sprinting, his body ran ahead into the view.
-    {
-        float kz = 1.0f - expf(-dt * EYE_LEAN_FOLLOW);
-        if (!g_eyeLeanHave) { g_eyeLean = z; g_eyeLeanHave = true; }
-        else g_eyeLean += (z - g_eyeLean) * kz;
-    }
-    g_eyeModelX = 0.0f;
-    g_eyeModelZ = g_eyeLean;
-    if (!g_eyeHave) { g_eyeHeight = target; g_eyeHave = true; }
-    g_eyeSide = 0.0f;
-    g_eyeAhead = g_eyeForward;
+    g_eyeHave = true;
     if (!g_offsetSaved) {
         __try {
             g_savedSide  = *(float*)((unsigned char*)cam + OFF_CAMERA_SIDE);
@@ -2423,49 +2918,24 @@ static void DriveHeadCamera(void* owner, float dt) {
             g_offsetSaved = true;
         } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
     }
-    if (g_pivotHooked) {
-        // PINNED TO THE HEAD BONE. The camera's pivot offset is given in HIS
-        // frame and the game turns it into a world point with his own body
-        // matrix (exe+0x49B8E5), so writing the head bone's model-space
-        // position straight into it puts the pivot exactly on his head - no
-        // smoothing, no heading of ours. EYE_AHEAD moves it from the head
-        // bone's center to his eyes, along his head's own forward.
-        // (Earlier this shook: the look-at and orbit came from two different
-        // body matrices and the arm was dragged by the game's own follow.
-        // Both are fixed - PivotLookAt makes the look-at this point and
-        // PivotArm carries the arm rigidly - and the head look-at IK that fed
-        // the camera back into the head is held neutral.)
-        g_eyeVec[0] = g_eyeVec[1] = g_eyeVec[2] = g_eyeVec[3] = 0.0f;
-        g_pivotFromBody = 1;
-        // The head's jolts RELATIVE TO HIS BODY are taken out, nothing else.
-        // His recording (new video.mp4, frames 100-111): on diagonals the
-        // head bone swings and bobs with every step and a camera pinned to it
-        // copied each jolt. Only the head's offset from his body is filtered
-        // (HEAD_FILTER, about a tenth of a second); his body's position and
-        // turning still move the camera exactly, so it cannot fall behind him.
-        float kh = 1.0f - expf(-dt * HEAD_FILTER);
-        // SIDEWAYS: NEVER. Strafing leans his head to the side, and when the
-        // view turns mid-strafe the animation re-blends over a moment - the
-        // pinned camera slid left/right with it "for a second" (his words:
-        // strafe left, then move the camera). Height and forward still follow
-        // the head bone, which keeps the camera on his head and out of his
-        // body at a sprint.
-        x = 0.0f;
-        if (!g_headHaveF) { g_headF[0] = x; g_headF[1] = target; g_headF[2] = z; g_headHaveF = true; }
-        else {
-            g_headF[0] += (x - g_headF[0]) * kh;
-            g_headF[1] += (target - g_headF[1]) * kh;
-            g_headF[2] += (z - g_headF[2]) * kh;
-        }
-        __try {
-            *(float*)((unsigned char*)cam + OFF_CAMERA_SIDE) = g_headF[0];
-            *(float*)((unsigned char*)cam + OFF_CAMERA_FORWARD) = g_headF[2] + EYE_AHEAD;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {}
-        target = g_headF[1];
+    // Only the head's movement RELATIVE TO HIS BODY is filtered, about a tenth
+    // of a second: it takes out the jolt of each step. His body's position and
+    // the view are never filtered, so the camera cannot trail him. Sideways is
+    // not followed at all: strafing leans the head, and the view slid with it.
+    float kh = 1.0f - expf(-dt * HEAD_FILTER);
+    if (!g_headHaveF) { g_headF[1] = target; g_headF[2] = z; g_headHaveF = true; }
+    else {
+        g_headF[1] += (target - g_headF[1]) * kh;
+        g_headF[2] += (z - g_headF[2]) * kh;
     }
-    g_eyeHeight = target;
-    __try { *(float*)((unsigned char*)cam + OFF_CAMERA_HEIGHT) = g_eyeHeight; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    g_eyeHeight = g_headF[1];
+    g_rawHead[0] = x; g_rawHead[1] = target; g_rawHead[2] = z;
+    // The arm turns around his own axis, so turning the view never moves it.
+    __try {
+        *(float*)((unsigned char*)cam + OFF_CAMERA_SIDE) = 0.0f;
+        *(float*)((unsigned char*)cam + OFF_CAMERA_FORWARD) = 0.0f;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    g_pivotFromBody = 1;
     InterlockedExchange64(&g_headWriteMs, (LONGLONG)GetTickCount64());
 }
 
@@ -2625,6 +3095,7 @@ static void NoteTurnSelf(void* self) {
         if (sprinting) InterlockedIncrement(&g_sprintFrames);
 
         bool free = EngineAllowsTurning(owner, obj);
+        g_actionFree = free;
         if (free) InterlockedIncrement(&g_freeFrames); else InterlockedIncrement(&g_busyFrames);
 
         // ROLL TRACE. Every frame of a roll, relative to the camera heading:
@@ -3249,8 +3720,9 @@ static void ApplyHeadHide() {
     void* player = PlayerObject();
     if (!player) return;
     float* v = (float*)((unsigned char*)player + OFF_HEAD_IN_PLAYER);
+    g_inMenu = InMenu();
     __try {
-        if (g_hideHead) {
+        if (g_hideHead && !g_inMenu) {
             if (!g_headTaken) {
                 g_headOriginal = *v;
                 // Never capture a NaN as "the original" - if a previous write
@@ -3466,9 +3938,7 @@ void Init(unsigned long long moduleBase, void (*log)(const char*, ...)) {
         "48 89 5C 24 18 57 48 83 EC 50 48 8B D9 48 8B 49 08 0F 29 7C 24 40 "
         "48 8B 01 44 0F 29 44 24 30 48 8B FA", "head eye point (PlayerLookAtCtrl)");
     InstallPartDrawHook();
-    InstallPivotHook();
-    if (g_pivotHooked) InstallArmHook();
-    if (g_pivotHooked) InstallTailHook();
+    InstallCamera();
     InstallMoveHook();
     // InstallVelHook() is NOT installed: easing his velocity put a sideways
     // lurch-and-return into the camera on every mouse movement while moving
@@ -3499,6 +3969,24 @@ void SetCameraYaw(float yaw, bool valid) {
 void SetStrafe(bool on) { g_strafe = on; }
 
 void SetEyePush(float meters) { g_eyePush = meters; }
+
+void SetArms(float up, float ahead, float pitch, float downAhead) {
+    g_armUp = up; g_armAhead = ahead; g_armPitch = pitch; g_downAhead = downAhead;
+}
+
+void SetHands(float below, float wristDegrees) {
+    if (below > 0.0f && below < 0.8f) HOLD_BELOW = below;
+    if (wristDegrees >= 0.0f && wristDegrees <= 180.0f) g_wristMost = wristDegrees * 0.01745329252f;
+}
+
+void SetFeel(float bob, float sway, float smoothing, bool late) {
+    g_headBob = Clamp(bob, 0.0f, 1.0f); g_swayScale = Clamp(sway, 0.0f, 4.0f);
+    g_smoothing = Clamp(smoothing, 0.0f, 3.0f); g_lateFix = late;
+}
+
+void SetFieldOfView(float vertical) {
+    if (vertical > 0.1f && vertical < 3.1f) g_halfView = vertical * 0.5f;
+}
 
 void SetHeadCamera(bool on, float bias) {
     g_headCamera = on;
@@ -3674,14 +4162,13 @@ static void ReportFirstPerson() {
     void* camObj = g_cameraObject2;
     uintptr_t camVt = 0;
     __try { if (camObj) camVt = *(uintptr_t*)camObj; } __except (EXCEPTION_EXECUTE_HANDLER) {}
-    Log("fp: sprint %ld lockmode %d | strafe movement forced %ld | dodge ctrl %p at 0x%lX held %.2f | speed %.2f | judder %.3f m | facing off by up to %.1f deg | turn fight %.1f deg | velocity jitter %.2f m/s",
+    Log("fp: sprint %ld lockmode %d | strafe movement forced %ld | dodge ctrl %p at 0x%lX held %.2f | speed %.2f | facing off by up to %.1f deg | turn fight %.1f deg | velocity jitter %.2f m/s",
         InterlockedExchange(&g_sprintFrames, 0), g_ownLockMode ? 1 : 0,
         InterlockedExchange(&g_forcedMoves, 0), g_dodgeCtl,
         InterlockedCompareExchange(&g_dodgeCtlWhere, 0, 0), g_buttonHeldFor, g_speed,
-        (float)g_judderMax, (float)g_facingJitterMax * 57.2958f, (float)g_turnFightMax * 57.2958f,
+        (float)g_facingJitterMax * 57.2958f, (float)g_turnFightMax * 57.2958f,
         (float)g_velJitterMax);
     g_velJitterMax = 0.0f;
-    g_judderMax = 0.0f;
     g_facingJitterMax = 0.0f;
     g_turnFightMax = 0.0f;
     (void)camVt;
@@ -3704,60 +4191,46 @@ static void ReportFirstPerson() {
         InterlockedCompareExchange(&g_eyeRejects, 0, 0));
 }
 
+// Every frame of the session, as a table next to the log.
+static void WriteFrames() {
+    static FILE* f = nullptr;
+    static LONG done = 0;
+    static long size = 0;
+    if (!f) {
+        char path[MAX_PATH];
+        HMODULE me = GetModuleHandleA("DS2Configurator.dll");
+        if (!GetModuleFileNameA(me, path, MAX_PATH)) return;
+        char* cut = strrchr(path, '\\');
+        if (!cut) return;
+        strcpy(cut + 1, "DS2Configurator_frames.csv");
+        f = fopen(path, "w");
+        if (!f) return;
+        size = fprintf(f, "dt,rootx,rooty,rootz,bodyyaw,viewyaw,pitch,eyex,eyey,eyez,headx,heady,headz,eyeh,offx,offz,missx,missz,planyaw,shown,flags,drawn,camx,camz,necky,neckz\n");
+        done = g_rowAt;
+    }
+    LONG at = g_rowAt;
+    if (at - done > ROWS - 64) done = at - (ROWS - 64);
+    for (; done < at && size < 40000000; done++) {
+        const FrameRow& r = g_rows[(unsigned)done % ROWS];
+        for (int i = 0; i < 26; i++) size += fprintf(f, i ? ",%.4f" : "%.5f", r.v[i]);
+        size += fprintf(f, "\n");
+    }
+    fflush(f);
+}
+
 static void ReportMotion() {
     if (!Log) return;
-    if (g_crFrames) {
-        Log("camera: walk angle from keys %ld (sign vote %.0f) | layout %d err %.3f/%.3f/%.3f/%.3f/%.3f/%.3f | keys from the game's rotation %ld (rejected %ld) | tail calls %ld blocked %ld/%ld/%ld/%ld | re-seated %ld | frames %ld | max turn %.2f deg/frame | max tilt %.2f deg/frame | turn reversals %ld | max position jump %.1f mm",
-            InterlockedExchange(&g_dirFromKeys, 0), g_dirSignVote,
-            (int)g_qBest, g_qErr[0], g_qErr[1], g_qErr[2], g_qErr[3], g_qErr[4], g_qErr[5],
-            InterlockedExchange(&g_qUsed, 0), InterlockedExchange(&g_qRejected, 0),
-            InterlockedExchange(&g_tailCalls, 0), InterlockedExchange(&g_tailB1, 0),
-            InterlockedExchange(&g_tailB2, 0), InterlockedExchange(&g_tailB3, 0), InterlockedExchange(&g_tailB4, 0),
-            InterlockedExchange(&g_tailFixes, 0), InterlockedExchange(&g_crFrames, 0), (float)g_crYawStepMax * 57.2958f,
-            (float)g_crPitchStepMax * 57.2958f, InterlockedExchange(&g_crReversals, 0),
-            (float)g_crPosStepMax * 1000.0f);
-        g_crYawStepMax = 0.0f; g_crPitchStepMax = 0.0f; g_crPosStepMax = 0.0f;
-    }
-    {
-        float rawMx = fmaxf(g_jRawX.maxAbs, g_jRawZ.maxAbs), rawAv = 0.5f * (JerkAvg(g_jRawX) + JerkAvg(g_jRawZ));
-        float lkMx = fmaxf(g_jLookX.maxAbs, g_jLookZ.maxAbs), lkAv = 0.5f * (JerkAvg(g_jLookX) + JerkAvg(g_jLookZ));
-        if (g_jRawX.n)
-            Log("jerk (%s, avg/max per frame): raw pos %.1f/%.1f mm | look %.1f/%.1f mm | height %.1f/%.1f mm | view turn %.2f/%.2f deg | body turn %.2f/%.2f deg",
-                g_pivotFromBody ? "FP" : "3P",
-                rawAv * 1000.0f, rawMx * 1000.0f, lkAv * 1000.0f, lkMx * 1000.0f,
-                JerkAvg(g_jH) * 1000.0f, g_jH.maxAbs * 1000.0f,
-                JerkAvg(g_jCam) * 57.2958f, g_jCam.maxAbs * 57.2958f,
-                JerkAvg(g_jBody) * 57.2958f, g_jBody.maxAbs * 57.2958f);
-        JerkReset(g_jRawX); JerkReset(g_jRawZ); JerkReset(g_jLookX); JerkReset(g_jLookZ);
-        JerkReset(g_jH); JerkReset(g_jCam); JerkReset(g_jBody);
-    }
-    LONG fr = InterlockedExchange(&g_prbFrames, 0);
-    LONG st = InterlockedExchange(&g_prbStalls, 0);
-    LONG bu = InterlockedExchange(&g_prbBursts, 0);
-    float mn = g_prbDtMin, mx = g_prbDtMax;
-    g_prbDtMin = 1.0f; g_prbDtMax = 0.0f;
-    if (fr > 0)
-        Log("motion: %s | frames %ld | frame time %.1f-%.1f ms | stalls %ld bursts %ld | avg speed %.2f",
-            g_pivotFromBody ? "FIRST PERSON" : "third person", fr, mn * 1000.0f, mx * 1000.0f,
-            st, bu, g_prbAvgStep);
-    if (InterlockedCompareExchange(&g_prbRowsReady, 0, 0)) {
-        LONG n = g_prbRowCount;
-        char line[1024]; int used = 0;
-        for (LONG i = 0; i < n; i++) {
-            int k = _snprintf_s(line + used, sizeof(line) - used, _TRUNCATE, "%s%.1f/%.1f",
-                                used ? " " : "", g_prbRows[i].dt * 1000.0f, g_prbRows[i].step * 100.0f);
-            if (k <= 0 || used + k > 900) {
-                Log("mtrace %s: %s", g_prbRows[0].fp ? "FP" : "3P", line);
-                used = 0;
-                k = _snprintf_s(line, sizeof(line), _TRUNCATE, "%.1f/%.1f",
-                                g_prbRows[i].dt * 1000.0f, g_prbRows[i].step * 100.0f);
-                if (k < 0) k = 0;
-            }
-            used += k;
-        }
-        if (used) Log("mtrace %s: %s  (ms/cm per frame)", g_prbRows[0].fp ? "FP" : "3P", line);
-        InterlockedExchange(&g_prbRowsReady, 0);
-    }
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+    LONG eyes = InterlockedExchange(&g_cameraFrames, 0), arms = InterlockedExchange(&g_armFrames, 0);
+    LONGLONG ticks = InterlockedExchange64(&g_armTicks, 0);
+    Log("camera: eyes placed %ld times | arms raised %ld times, weight %.2f, held up %.2f ahead %.2f, carried %ld (%.2f), held %ld gap %.3f, %.1f us a frame | speed %.2f",
+        eyes, arms, g_armWeight, g_holdUp, g_holdAhead, InterlockedExchange(&g_carryFrames, 0), g_carry, InterlockedExchange(&g_heldFrames, 0), g_heldGap, eyes ? (double)ticks * 1e6 / (double)f.QuadPart / eyes : 0.0, g_camSpeed);
+    Log("rig: late turns %ld (skipped %ld, other thread %ld) most %.1f deg %.0f mm | models moved %ld, no hands %ld | eye height %.2f stand %.2f neck under %.2f | drawn %d",
+        InterlockedExchange(&g_lateDone, 0), InterlockedExchange(&g_lateSkipped, 0), InterlockedExchange(&g_lateOther, 0), g_lateYawMost * 57.3f, g_mismatchMost * 1000.0f,
+        InterlockedExchange(&g_piecesMoved, 0), InterlockedExchange(&g_noHands, 0), g_eyeH, g_standH, g_neckUnder, g_drawnN);
+    g_lateYawMost = g_mismatchMost = 0.0f;
+    WriteFrames();
+    Log("wrists: extra bend %.0f deg, now %.0f | two hands %.2f | menu %d", g_wristWas * 57.3f, g_wristNow * 57.3f, g_twoHands, (int)g_inMenu);
 }
 
 void Poll() {
@@ -3787,9 +4260,7 @@ void Shutdown() {
     RemoveDirHook();
     RemoveVelHook();
     RemoveMoveHook();
-    RemoveTailHook();
-    RemoveArmHook();
-    RemovePivotHook();
+    RemoveCamera();
     RemoveHook();
 }
 

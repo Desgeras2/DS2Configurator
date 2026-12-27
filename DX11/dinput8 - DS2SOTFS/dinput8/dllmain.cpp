@@ -1,5 +1,10 @@
 #include "pch.h"
 #include "firstperson.h"
+DWORD64 AOBScan(DWORD64,DWORD64,const BYTE*,const BYTE*,size_t);
+DWORD64 ResolveRIP(DWORD64,int,int);
+bool IsValidPointer(void*,size_t);
+bool WriteProtectedMemory(void*,const void*,size_t);
+void HideLetterbox(DWORD64 lbPtrAddr);
 #include <fstream>
 #include <string>
 #include <stdarg.h>
@@ -184,6 +189,18 @@ bool firstPersonStrafe = false;
 // read. Eye Bias lifts or lowers the eye from that bone, in meters.
 bool  firstPersonHeadCamera = true;
 float firstPersonEyeBias = 0.0f;
+// The arms and weapon in first person: raised, moved forward (meters), and how
+// much they follow the view up and down.
+float firstPersonArmRaise   = 0.24f;
+float firstPersonArmForward = 0.15f;
+float firstPersonArmFollow  = 0.8f;
+float firstPersonLookDownLean = 0.14f;
+float firstPersonHandDrop = 0.24f;
+float firstPersonWristBend = 25.0f;
+float firstPersonHeadBob = 0.25f;
+float firstPersonSway = 1.0f;
+float firstPersonSmoothing = 1.0f;
+bool  firstPersonLateFix = true;
 
 // The camera's yaw, in radians, at +0x6CC of the camera ORIENTATION object.
 //
@@ -212,30 +229,12 @@ float firstPersonEyeBias = 0.0f;
 // The camera's forward basis vector: x at +0x510, z at +0x518.
 #define CAMERA_BASIS_OFFSET 0x510
 
-static DWORD64 AOBScan(DWORD64 start, DWORD64 end, const BYTE* sig, const BYTE* mask, size_t len) {
-    for (DWORD64 addr = start; addr < end - len; addr++) {
-        bool match = true;
-        for (size_t i = 0; i < len && match; i++) {
-            __try {
-                if (mask[i] == 0xFF && *(BYTE*)(addr + i) != sig[i]) match = false;
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER) { match = false; }
-        }
-        if (match) return addr;
-    }
-    return 0;
-}
+/*moved*/
 
 // Resolve a RIP-relative MOV instruction: addr points to the opcode byte (e.g. 48 8B 05),
 // instrLen is the full instruction length (7 for 48 8B 05 xx xx xx xx),
 // dispOffset is the byte offset of the 4-byte displacement within the instruction.
-static DWORD64 ResolveRIP(DWORD64 instrAddr, int instrLen, int dispOffset) {
-    __try {
-        INT32 disp = *(INT32*)(instrAddr + dispOffset);
-        return instrAddr + instrLen + disp;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
-}
+/*moved*/
 
 bool HasConfigChanged() {
     WIN32_FILE_ATTRIBUTE_DATA fileData;
@@ -293,6 +292,16 @@ void LoadConfig() {
         else if (keyStr == "First Person Head Camera") { firstPersonHeadCamera = !(valueStr == "False" || valueStr == "false"); }
         else if (keyStr == "First Person Eye Bias")  { try { firstPersonEyeBias = std::stof(valueStr); } catch (...) {} }
         else if (keyStr == "First Person Follow Rate") { try { firstPersonFollowRate = std::stof(valueStr); } catch (...) {} }
+        else if (keyStr == "First Person Arm Raise")   { try { firstPersonArmRaise = std::stof(valueStr); } catch (...) {} }
+        else if (keyStr == "First Person Arm Forward") { try { firstPersonArmForward = std::stof(valueStr); } catch (...) {} }
+        else if (keyStr == "First Person Arm Follow")  { try { firstPersonArmFollow = std::stof(valueStr); } catch (...) {} }
+        else if (keyStr == "First Person Look Down Lean") { try { firstPersonLookDownLean = std::stof(valueStr); } catch (...) {} }
+        else if (keyStr == "First Person Hand Drop")  { try { firstPersonHandDrop = std::stof(valueStr); } catch (...) {} }
+        else if (keyStr == "First Person Wrist Bend") { try { firstPersonWristBend = std::stof(valueStr); } catch (...) {} }
+        else if (keyStr == "First Person Head Bob")   { try { firstPersonHeadBob = std::stof(valueStr); } catch (...) {} }
+        else if (keyStr == "First Person Sway")       { try { firstPersonSway = std::stof(valueStr); } catch (...) {} }
+        else if (keyStr == "First Person Smoothing")  { try { firstPersonSmoothing = std::stof(valueStr); } catch (...) {} }
+        else if (keyStr == "First Person Turn With View") { firstPersonLateFix = !(valueStr == "False" || valueStr == "false"); }
         else if (keyStr == "First Person Eye Push")  { try { firstPersonEyePush = std::stof(valueStr); } catch (...) {} }
         else if (keyStr == "First Person Action Gap")  { try { firstPersonActionGap = std::stof(valueStr); } catch (...) {} }
         else if (keyStr == "First Person Action Hold") { try { firstPersonActionHold = (int)std::stof(valueStr); } catch (...) {} }
@@ -300,28 +309,9 @@ void LoadConfig() {
     config.close();
 }
 
-bool IsValidPointer(void* ptr, size_t size) {
-    if (!ptr) return false;
-    __try {
-        volatile char dummy = *((char*)ptr);
-        if (size > 1) dummy = *(((char*)ptr) + size - 1);
-        return true;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-}
+/*moved*/
 
-bool WriteProtectedMemory(void* address, const void* data, size_t size) {
-    DWORD oldProtect;
-    if (!VirtualProtect(address, size, PAGE_EXECUTE_READWRITE, &oldProtect)) return false;
-    bool success = false;
-    __try {
-        memcpy(address, data, size);
-        success = memcmp(address, data, size) == 0;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) { success = false; }
-    VirtualProtect(address, size, oldProtect, &oldProtect);
-    return success;
-}
+/*moved*/
 
 
 void FindAddresses() {
@@ -386,6 +376,7 @@ void UpdateCamera() {
     {
         float useFOV = (firstPersonActive && firstPersonFOV > 0.0f) ? firstPersonFOV : customFOV;
         WriteProtectedMemory(fovPtr, &useFOV, sizeof(float));
+        FirstPerson::SetFieldOfView(useFOV);
     }
     // FIRST PERSON is these two numbers, not a camera mode.
     //
@@ -409,9 +400,9 @@ void UpdateCamera() {
     float useDistance = cameraDistance;
     if (firstPersonActive) {
         useDistance = firstPersonDistance;
-        // With the head camera live the pivot IS the eye, so the boom only
-        // has to be long enough for the engine to keep turning the view.
-        if (FirstPerson::HeadCameraLive()) useDistance = 0.10f;
+        // With the head camera live the eyes are placed after the camera update,
+        // so the game's arm keeps a normal length and turns the view smoothly.
+        if (FirstPerson::HeadCameraLive()) useDistance = 1.8f;
         // A distance of ZERO makes the camera undriveable - the engine
         // normalizes by the boom length, so it cannot be nothing. Negative
         // mirrors the view. The boom therefore keeps a small working length
@@ -425,12 +416,8 @@ void UpdateCamera() {
     float* distancePtr = (float*)(*nextPtr + FOV_OFFSET + CAMERA_DISTANCE_OFFSET_RELATIVE_TO_FOV);
     if (IsValidPointer(distancePtr, sizeof(float)))
         WriteProtectedMemory(distancePtr, &useDistance, sizeof(float));
-    // While the head camera is live it owns Height, writing it every frame
-    // from the game thread; this 50 ms thread writing a fixed value on top
-    // would make the view jump between the two.
     float* heightPtr = (float*)(*nextPtr + FOV_OFFSET + CAMERA_HEIGHT_OFFSET_RELATIVE_TO_FOV);
-    bool headOwnsHeight = firstPersonActive && FirstPerson::HeadCameraLive();
-    if (!headOwnsHeight && IsValidPointer(heightPtr, sizeof(float)))
+    if (IsValidPointer(heightPtr, sizeof(float)))
         WriteProtectedMemory(heightPtr, &useHeight, sizeof(float));
     // In first person the camera must not lag the character at all, so the
     // follow rate is pinned to 1 - anything less leaves the view swimming
@@ -471,17 +458,7 @@ void UpdateCamera() {
     FirstPerson::OfferCameraObject((void*)*nextPtr);
 
     if (!cutsceneLetterboxing && lbPtrAddr) {
-        __try {
-            DWORD64 p = *(DWORD64*)lbPtrAddr;    if (!p) goto lb_done;
-            p = *(DWORD64*)(p + 0x8);  if (!p) goto lb_done;
-            p = *(DWORD64*)(p + 0x20); if (!p) goto lb_done;
-            p = *(DWORD64*)(p + 0xE0); if (!p) goto lb_done;
-            p = *(DWORD64*)(p + 0x8);  if (!p) goto lb_done;
-            p = *(DWORD64*)(p + 0x70); if (!p) goto lb_done;
-            p = *(DWORD64*)(p + 0x38); if (!p) goto lb_done;
-            *((BYTE*)(p + 0xC3)) = 0x42;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {}
-        lb_done:;
+        HideLetterbox(lbPtrAddr);
     }
 }
 
@@ -564,6 +541,9 @@ DWORD WINAPI MonitorThreadProc(LPVOID lpParam) {
         FirstPerson::SetHideParts(firstPersonHideParts);
     FirstPerson::SetHideHead(firstPersonActive && firstPersonHideHead);
         FirstPerson::SetActionYield(firstPersonActionGap, firstPersonActionHold);
+        FirstPerson::SetArms(firstPersonArmRaise, firstPersonArmForward, firstPersonArmFollow, firstPersonLookDownLean);
+        FirstPerson::SetHands(firstPersonHandDrop, firstPersonWristBend);
+        FirstPerson::SetFeel(firstPersonHeadBob, firstPersonSway, firstPersonSmoothing, firstPersonLateFix);
         FirstPerson::Poll();
         Sleep(50);
     }
