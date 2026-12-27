@@ -139,6 +139,9 @@ void SetThirdPerson(float side);
 // not looking through the game's own sight.
 bool ShowReticle();
 
+// Which of the game's views is on screen; 8 is the equipment screen and its like.
+int GameView();
+
 // Drive the camera's Height from the head bone every frame, on the game
 // thread, so the view sits at his eyes and moves with the animation. `bias`
 // is added to the eye height in meters.

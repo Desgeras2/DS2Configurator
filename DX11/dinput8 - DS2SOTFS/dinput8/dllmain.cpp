@@ -3,6 +3,7 @@
 #include "hud.h"
 #include "settings.h"
 #include "window.h"
+#include "controls.h"
 DWORD64 AOBScan(DWORD64,DWORD64,const BYTE*,const BYTE*,size_t);
 DWORD64 ResolveRIP(DWORD64,int,int);
 bool IsValidPointer(void*,size_t);
@@ -219,6 +220,8 @@ float dualWieldAngle = 8.0f;                    // each weapon outward, degrees
 // where each element was dragged to (1280 x 720 units from its usual place).
 float hudScale = 1.0f, hudMargin = 1.0f, hudX[6] = {}, hudY[6] = {};
 int   menuKey = VK_OEM_3;                       // ` on a US keyboard
+int   kickKey = 'C', hotkey[8] = { '1', '2', '3', '4', '5', '6', '7', '8' }, hotkeyItem[8] = {};
+int   keyboardPreset = 0, keyboardBefore = 0;
 
 // The camera's yaw, in radians, at +0x6CC of the camera ORIENTATION object.
 //
@@ -309,6 +312,15 @@ static const struct { const char* key; float* number; bool* flag; bool flipped; 
     { "HUD Boss Health X", &hudX[4] }, { "HUD Boss Health Y", &hudY[4] },
     { "HUD Status Buildup X", &hudX[5] }, { "HUD Status Buildup Y", &hudY[5] },
     { "First Person Key", nullptr, nullptr, false, &firstPersonToggleKey }, { "Menu Key", nullptr, nullptr, false, &menuKey },
+    { "Kick Key", nullptr, nullptr, false, &kickKey }, { "Keyboard Preset", nullptr, nullptr, false, nullptr, &keyboardPreset }, { "Keyboard Before", nullptr, nullptr, false, nullptr, &keyboardBefore },
+    { "Hotkey 1 Key", nullptr, nullptr, false, &hotkey[0] }, { "Hotkey 1 Item", nullptr, nullptr, false, nullptr, &hotkeyItem[0] },
+    { "Hotkey 2 Key", nullptr, nullptr, false, &hotkey[1] }, { "Hotkey 2 Item", nullptr, nullptr, false, nullptr, &hotkeyItem[1] },
+    { "Hotkey 3 Key", nullptr, nullptr, false, &hotkey[2] }, { "Hotkey 3 Item", nullptr, nullptr, false, nullptr, &hotkeyItem[2] },
+    { "Hotkey 4 Key", nullptr, nullptr, false, &hotkey[3] }, { "Hotkey 4 Item", nullptr, nullptr, false, nullptr, &hotkeyItem[3] },
+    { "Hotkey 5 Key", nullptr, nullptr, false, &hotkey[4] }, { "Hotkey 5 Item", nullptr, nullptr, false, nullptr, &hotkeyItem[4] },
+    { "Hotkey 6 Key", nullptr, nullptr, false, &hotkey[5] }, { "Hotkey 6 Item", nullptr, nullptr, false, nullptr, &hotkeyItem[5] },
+    { "Hotkey 7 Key", nullptr, nullptr, false, &hotkey[6] }, { "Hotkey 7 Item", nullptr, nullptr, false, nullptr, &hotkeyItem[6] },
+    { "Hotkey 8 Key", nullptr, nullptr, false, &hotkey[7] }, { "Hotkey 8 Item", nullptr, nullptr, false, nullptr, &hotkeyItem[7] },
     // from here on in the file only
     { "First Person Facing", nullptr, &firstPersonFacing }, { "First Person Strafe", nullptr, &firstPersonStrafe }, { "First Person Head Camera", nullptr, &firstPersonHeadCamera },
     { "First Person Hide Head", nullptr, &firstPersonHideHead }, { "First Person Turn With View", nullptr, &firstPersonLateFix },
@@ -394,9 +406,11 @@ void LoadConfig() {
             } else if (s.vk) {
                 const int vk = KeyFromName(value); if (vk) *s.vk = vk;
             } else {
-                char* end = nullptr; const float v = strtof(value.c_str(), &end);
+                char* end = nullptr;
+                if (s.whole) { const long n = strtol(value.c_str(), &end, 10); if (end != value.c_str()) *s.whole = (int)n; continue; }
+                const float v = strtof(value.c_str(), &end);
                 if (end == value.c_str() || !isfinite(v)) continue;
-                if (s.number) *s.number = v; else *s.whole = (int)v;
+                *s.number = v;
             }
         }
     }
@@ -575,6 +589,7 @@ DWORD WINAPI MonitorThreadProc(LPVOID lpParam) {
     Hud::Install(baseAddress, &Log);
     FirstPerson::Init(baseAddress, &Log);
     Window::Install(baseAddress, &Log);
+    Controls::Install(baseAddress, &Log);
     firstPersonActive = firstPersonView;
     ApplyFirstPerson();
     while (threadRunning) {
@@ -613,6 +628,7 @@ DWORD WINAPI MonitorThreadProc(LPVOID lpParam) {
         FirstPerson::Poll();
         Hud::Poll();
         Window::Poll();
+        Controls::Poll();
         Sleep(50);
     }
     return 0;
@@ -653,7 +669,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         // call into freed memory the next time the player turns.
         FirstPerson::Shutdown();
         Hud::Remove();
-        Window::Remove();
+        Window::Remove(); Controls::Remove();
         break;
     }
     return TRUE;

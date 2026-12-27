@@ -93,7 +93,7 @@ inline void Texel(const Sheet& s, int x, int y, BYTE* o) {                  // r
 
 // ---- pictures ----------------------------------------------------------------
 enum Id { kWindow, kSideRule, kFootRule, kPlate, kPlateMid, kBoxLine, kBoxSide, kArrow, kArrowGlow, kTrack, kFill, kGlow,
-          kSlot, kSlotGlow, kStripEnd, kHelp, kHelpMid, kTitleIcon, kPointer, kCam, kBody, kHand, kHud, kKeys,
+          kSlot, kSlotGlow, kStripEnd, kHelp, kHelpMid, kTitleIcon, kPointer, kCam, kBody, kHand, kHud, kBag, kKeys,
           kBtnA, kBtnB, kBtnLB, kBtnRB, kBtnPad, kSight, kCount };
 struct Piece { int w = 0, h = 0; std::vector<BYTE> px; LoaderSprite sprite = 0; bool made = false; };
 
@@ -207,7 +207,7 @@ inline void ReadInto(Set& r) {
     Cut(p[kSlotGlow], signs, 1239, 302, 1320, 394, ADD); Cut(p[kStripEnd], signs, 1215, 302, 1236, 391);
     Cut(p[kHelp], strip, 228, 146, 652, 208); Cut(p[kHelpMid], strip, 619, 146, 652, 208);
     Cut(p[kTitleIcon], menu, 977, 977, 1000, 1000); Cut(p[kPointer], pointer, 0, 0, pointer.w, pointer.h);
-    Cut(p[kCam], menu, 528, 723, 570, 765); Cut(p[kBody], menu, 740, 723, 782, 765); Cut(p[kHand], menu, 870, 790, 922, 856); Cut(p[kHud], menu, 829, 723, 871, 765); Cut(p[kKeys], menu, 625, 769, 667, 811);
+    Cut(p[kCam], menu, 528, 723, 570, 765); Cut(p[kBody], menu, 740, 723, 782, 765); Cut(p[kHand], menu, 870, 790, 922, 856); Cut(p[kHud], menu, 829, 723, 871, 765); Cut(p[kBag], menu, 784, 723, 826, 765); Cut(p[kKeys], menu, 625, 769, 667, 811);
     // a tab's frame is three cuts of one picture: head, a stretch between, foot
     Piece& slot = p[kSlot]; slot.w = 77; slot.h = 87; slot.px.assign(77 * 87 * 4, 0);
     for (int y = 0; y < 87; ++y) for (int x = 0; x < 77; ++x) {

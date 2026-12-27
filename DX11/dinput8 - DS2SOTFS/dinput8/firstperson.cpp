@@ -2460,10 +2460,62 @@ static void FollowUpdate(unsigned char* op, float dt) {
     FinishFrame(op, dt, false);
 }
 
+// THE EQUIPMENT SCREEN, FROM IN FRONT OF HIM.
+//
+// The game turns its own camera over to these menus as view 8 and leaves it on the
+// side it was on, which in first person is behind his head. While that view is up
+// first person lets go of him altogether (NoteTurnSelf), and the picture the game
+// made is swung around him, as a whole, until it is his face it looks at. That is
+// done to the finished view, so where he stands on the screen, the distance and the
+// right stick stay the game's own. It fades with the game's own blend in and out.
+//     +0x0D0 the view   +0x0D4 blending   +0x0D8 from   +0x0DC / +0x0E0 time left of
+//     +0x1160 the menus' camera, inside it
+static const int VIEW_MENU = 8, OFF_MENU_IN_INGAME = 0x1160;
+static const uintptr_t RVA_MENU_CAMERA = 0x10ACA98;
+static float g_menuTurn = 0.0f;
+static volatile LONG g_menuViews = 0, g_menuFrames = 0;
+
+static bool BodyYaw(V3* at, float* yaw) {
+    void* player = PlayerObject(); if (!player) return false;
+    __declspec(align(16)) float buf[16] = { 0 };
+    const float* m = (*(WorldMatrixFn**)player)[0x138 / sizeof(void*)](player, buf); if (!m) m = buf;
+    *at = { m[12], m[13], m[14] }; *yaw = atan2f(m[8], m[10]);
+    return m[8] * m[8] + m[10] * m[10] > 0.5f;
+}
+static void FaceHim(unsigned char* op, float dt) {
+    static bool open = false, have = false; static float since = 0.0f;
+    if (*(const uintptr_t*)op != g_base + RVA_INGAME_VTABLE) return;
+    const int view = *(const int*)(op + 0xD0), from = *(const int*)(op + 0xD4) ? *(const int*)(op + 0xD8) : -1;
+    if (view != VIEW_MENU && from != VIEW_MENU) { open = have = false; g_menuTurn = 0.0f; return; }
+    const float all = *(const float*)(op + 0xE0), left = from >= 0 && all > 0.001f ? Clamp(*(const float*)(op + 0xDC) / all, 0.0f, 1.0f) : 0.0f;
+    const float much = view == VIEW_MENU ? 1.0f - left : left;
+    V3 at; float body; if (!BodyYaw(&at, &body)) return;
+    if (!open) { open = true; have = false; since = 0.0f; InterlockedIncrement(&g_menuViews); }
+    // Where the game's own menu camera stands. He may still be turning as it opens;
+    // after that the right stick is free to go around him.
+    if (view == VIEW_MENU && since < 1.2f) {
+        const unsigned char* menu = op + OFF_MENU_IN_INGAME;
+        const bool his = *(const uintptr_t*)menu == g_base + RVA_MENU_CAMERA;
+        const V3 d = *(const V3*)((his ? menu : op) + 0x40) - at;
+        since += dt;
+        if (d.x * d.x + d.z * d.z > 0.04f && (his || from < 0)) {
+            float to = WrapAngle(body - atan2f(d.x, d.z)); if (fabsf(to) < 0.35f) to = 0.0f;     // already in front
+            if (!have) { have = true; g_menuTurn = to; if (Log) Log("menu view: %.0f deg around him from the game's own, to his face", to * 57.3f); }
+            else g_menuTurn = WrapAngle(g_menuTurn + WrapAngle(to - g_menuTurn) * (1.0f - expf(-dt * 10.0f)));
+        }
+    }
+    const float a = g_menuTurn * much; if (fabsf(a) < 0.0005f) return;
+    float* m = (float*)(op + 0x10);
+    for (int i = 0; i < 3; i++) *(V3*)(m + i * 4) = Rotate(YawQ(a), *(V3*)(m + i * 4));
+    *(V3*)(m + 12) = at + Rotate(YawQ(a), *(V3*)(m + 12) - at);
+    InterlockedIncrement(&g_menuFrames);
+}
+
 static void IngameUpdate(unsigned char* op, float dt) {
     g_aimWaits = false;
     LONG serial = g_serial;
     g_ingameUpdate(op, dt);
+    if (g_pivotFromBody) { __try { FaceHim(op, dt); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
     if (!g_pivotFromBody || !g_headHaveF) { g_aimWaits = false; return; }
     if (g_serial == serial && (g_aimWaits || Aiming(op))) FinishFrame(op, dt, true);
     g_aimWaits = false;
@@ -3204,10 +3256,155 @@ static void* HeldUpdate(unsigned char* self, void* a, void* b, void* c) {
     return r;
 }
 
+// HIS HEAD, GONE FROM HIS OWN VIEW AND STILL IN HIS SHADOW.
+//
+// Not a number in his head's size hides it, but in everything that is drawn, his
+// shadow too. So that is done for a few frames only, to learn which bones of which
+// drawn piece it reaches - face, hair, helmet, beard, the collar that hangs on them.
+// Then his head is put back, and those bones are taken out for his view alone: the
+// draw is given a copy of the piece's bone matrices without them. The light's own
+// draws get the real ones.
+//     drawn piece  +0x070 skeleton (+0x28 of it, +0x098: bones in his own space)
+//                  +0x080 how many   +0x0A8 bone matrices, 3 x 4 each
+//     draw list    +0x114 what is being drawn: 2 to 0x1E are the shadow maps
+//     2F2780       (piece, list, command) one draw, when its command runs
+//     2F1910       (piece, device, kind) one draw at once, never a shadow
+//     2F3016       in 2F2CB0, noting a draw for a batch: rdi piece, rsi list
+static const uintptr_t RVA_DRAW_ONE = 0x2F2780, RVA_DRAW_NOW = 0x2F1910, RVA_DRAW_NOTE = 0x2F3016;
+static const unsigned char DRAW_ONE_IS[14]  = { 0x40,0x55,0x56,0x57,0x41,0x57,0x48,0x8D,0xAC,0x24,0x28,0xFD,0xFF,0xFF };
+static const unsigned char DRAW_NOW_IS[16]  = { 0x40,0x55,0x53,0x56,0x41,0x56,0x41,0x57,0x48,0x8D,0xAC,0x24,0x70,0xFD,0xFF,0xFF };
+static const unsigned char DRAW_NOTE_IS[16] = { 0x48,0x8B,0x87,0xA8,0x00,0x00,0x00,0x48,0x89,0x44,0x24,0x78,0x41,0x83,0xFC,0x05 };
+typedef unsigned long long (*DrawFn)(unsigned char*, unsigned char*, unsigned long long);
+static DrawFn g_drawOne = nullptr, g_drawNow = nullptr;
+static Hooks::Patch g_skinPatch[3] = {};
+static bool g_skinsReady = false;
+enum { HEAD_SHOWN, HEAD_LEARN, HEAD_SPLIT, HEAD_OLD };          // old: gone from the shadow as well
+static volatile int g_headMode = HEAD_SHOWN;
+static int g_headSince = 0;                                      // the game's frame the learning began at
+static const int MAX_SKINS = 64, MAX_SKIN = 512, SKIN_SIZE = 0x2D0, ROW = 48;
+struct NoHead { float* raw; float* out[4]; int now; bool filled; };      // four: a batch is drawn some time after it is noted
+struct Skin { unsigned char* piece; const float* bones; int n, room, hidden; ULONGLONG seen; bool posed; unsigned char gone[MAX_SKIN]; NoHead of[2]; };
+static Skin g_skins[MAX_SKINS];
+static int  g_skinN = 0;
+static SRWLOCK g_skinLock = SRWLOCK_INIT;
+static volatile LONG g_headAway = 0, g_headLit = 0;
+
+static int GameFrame() { unsigned char* s = *(unsigned char**)(g_base + RVA_GAME_SINGLETON); return s ? *(int*)(s + 0x104) : 0; }
+
+static Skin* FindSkin(const unsigned char* piece) {
+    for (int i = 0; i < g_skinN; i++) if (g_skins[i].piece == piece) return &g_skins[i];
+    return nullptr;
+}
+// A piece of him, or, while learning, any piece at all: only his can have such bones.
+static void SeeSkin(unsigned char* piece, bool posed) {
+    if (!piece) return;
+    const float* bones = *(const float* const*)(piece + 0xA8); const int n = *(const int*)(piece + 0x80);
+    if (!bones || n <= 0 || n > MAX_SKIN) return;
+    const int mode = g_headMode;
+    int first = -1;
+    if (mode == HEAD_LEARN) for (int i = 0; i < n && first < 0; i++) if (bones[i * 12] != bones[i * 12] || bones[i * 12 + 3] != bones[i * 12 + 3]) first = i;
+    if (!posed && first < 0) return;
+    AcquireSRWLockExclusive(&g_skinLock);
+    Skin* s = FindSkin(piece);
+    if (!s || s->bones != bones || s->n != n) {
+        if (!s && g_skinN < MAX_SKINS) s = &g_skins[g_skinN++];
+        if (s) { s->piece = piece; s->bones = bones; s->n = n; s->hidden = 0; s->posed = posed; memset(s->gone, 0, sizeof(s->gone)); s->of[0].filled = s->of[1].filled = false; }
+        if (mode == HEAD_SPLIT) { g_headMode = HEAD_LEARN; g_headSince = GameFrame(); }        // he put something on
+    }
+    if (s) {
+        s->seen = GetTickCount64(); s->posed |= posed;
+        if (first >= 0) for (int i = first; i < n; i++) if (!s->gone[i] && (bones[i * 12] != bones[i * 12] || bones[i * 12 + 3] != bones[i * 12 + 3])) { s->gone[i] = 1; s->hidden++; }
+    }
+    ReleaseSRWLockExclusive(&g_skinLock);
+}
+static void ForgetSkins() { AcquireSRWLockExclusive(&g_skinLock); for (int i = 0; i < g_skinN; i++) g_skins[i].piece = nullptr; g_skinN = 0; ReleaseSRWLockExclusive(&g_skinLock); }
+static bool SkinsLearned() {
+    int with = 0, bones = 0; bool room = true;
+    AcquireSRWLockExclusive(&g_skinLock);
+    for (int i = 0; i < g_skinN; i++) {
+        Skin& s = g_skins[i]; if (!s.hidden) continue;
+        with++; bones += s.hidden;
+        if (s.room >= s.n) continue;
+        // An old one is left alone: something noted earlier may still be drawn from it.
+        unsigned char* m = (unsigned char*)VirtualAlloc(nullptr, (size_t)s.n * ROW * 10, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!m) { room = false; continue; }
+        s.room = s.n;
+        for (auto& of : s.of) { of.raw = (float*)m; m += s.n * ROW; for (auto& o : of.out) { o = (float*)m; m += s.n * ROW; } of.filled = false; }
+    }
+    ReleaseSRWLockExclusive(&g_skinLock);
+    if (with && room && Log) Log("head: out of his view only, still in his shadow - %d bones in %d of his %d pieces", bones, with, g_skinN);
+    return with && room;
+}
+static const float* WithoutHead(Skin& s, int which, const float* now) {
+    NoHead& of = s.of[which]; const size_t size = (size_t)s.n * ROW;
+    if (!of.filled || memcmp(of.raw, now, size)) {
+        of.filled = true; of.now = (of.now + 1) & 3; memcpy(of.raw, now, size);
+        float* o = of.out[of.now]; memcpy(o, of.raw, size);
+        const unsigned int none = 0x7FC00000u;
+        for (int i = 0; i < s.n; i++) if (s.gone[i]) for (int k = 0; k < 12; k++) memcpy(o + i * 12 + k, &none, 4);
+    }
+    return of.out[of.now];
+}
+// The matrices a draw is to use, when they are not the piece's own.
+static bool HeadAway(unsigned char* piece, int kind, const float** bones, const float** own) {
+    if (g_headMode == HEAD_LEARN) { SeeSkin(piece, false); return false; }
+    if (g_headMode != HEAD_SPLIT) return false;
+    bool swap = false;
+    AcquireSRWLockExclusive(&g_skinLock);
+    __try {
+        Skin* s = FindSkin(piece);
+        if (s && s->hidden && s->room >= s->n && *(const float* const*)(piece + 0xA8) == s->bones && *(const int*)(piece + 0x80) == s->n && (!s->posed || GetTickCount64() - s->seen < 500)) {
+            if (kind >= 2 && kind <= 0x1E) InterlockedIncrement(&g_headLit);
+            else {
+                *bones = WithoutHead(*s, 0, s->bones);
+                const float* o = own ? *(const float* const*)(piece + 0x98) : nullptr;
+                if (own) *own = o ? WithoutHead(*s, 1, o) : nullptr;
+                InterlockedIncrement(&g_headAway); swap = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { swap = false; }
+    ReleaseSRWLockExclusive(&g_skinLock);
+    return swap;
+}
+static unsigned long long DrawAs(DrawFn draw, unsigned char* piece, unsigned char* list, unsigned long long c, int kind) {
+    __declspec(align(16)) unsigned char as[SKIN_SIZE]; unsigned char* use = piece;
+    __try {
+        const float *bones = nullptr, *own = nullptr;
+        if (HeadAway(piece, kind, &bones, &own)) {
+            memcpy(as, piece, SKIN_SIZE); *(const float**)(as + 0xA8) = bones; if (own) *(const float**)(as + 0x98) = own; use = as;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { use = piece; }
+    return draw(use, list, c);
+}
+static unsigned long long DrawOne(unsigned char* piece, unsigned char* list, unsigned long long command) {
+    int kind = 2; if (g_headMode) { __try { kind = *(int*)(list + 0x114); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+    return DrawAs(g_drawOne, piece, list, command, kind);
+}
+static unsigned long long DrawNow(unsigned char* piece, unsigned char* device, unsigned long long c) { return DrawAs(g_drawNow, piece, device, c, 0x22); }
+static const float* DrawNote(unsigned char* piece, unsigned char* list) {
+    const float* bones = *(const float* const*)(piece + 0xA8);
+    if (g_headMode) { __try { HeadAway(piece, *(int*)(list + 0x114), &bones, nullptr); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+    return bones;
+}
+static void InstallSkins() {
+    static unsigned char* room = Hooks::Room(); if (!room) return;
+    const bool one = Hooks::Put(g_skinPatch[0], g_base + RVA_DRAW_ONE, DRAW_ONE_IS, sizeof(DRAW_ONE_IS), (void*)&DrawOne, room, (void**)&g_drawOne);
+    const bool now = Hooks::Put(g_skinPatch[1], g_base + RVA_DRAW_NOW, DRAW_NOW_IS, sizeof(DRAW_NOW_IS), (void*)&DrawNow, room + 64, (void**)&g_drawNow);
+    // In the middle of a function: only rax and the comparison behind it matter there.
+    unsigned char* st = room + 128; unsigned char* w = st; const unsigned long long ours = (unsigned long long)&DrawNote, back = g_base + RVA_DRAW_NOTE + 16;
+    const unsigned char a[] = { 0x48,0x89,0xF9, 0x48,0x89,0xF2, 0x48,0xB8 }; memcpy(w, a, 8); w += 8; memcpy(w, &ours, 8); w += 8;    // mov rcx,rdi; mov rdx,rsi; mov rax,DrawNote
+    const unsigned char b[] = { 0xFF,0xD0, 0x48,0x89,0x44,0x24,0x78, 0x41,0x83,0xFC,0x05, 0xFF,0x25,0,0,0,0 }; memcpy(w, b, 17); w += 17; memcpy(w, &back, 8);    // call rax; mov [rsp+78h],rax; cmp r12d,5; jmp back
+    void* unused = nullptr;
+    const bool note = one && now && Hooks::Put(g_skinPatch[2], g_base + RVA_DRAW_NOTE, DRAW_NOTE_IS, sizeof(DRAW_NOTE_IS), st, room + 256, &unused);
+    g_skinsReady = one && now && note;
+    if (!g_skinsReady) for (auto& p : g_skinPatch) Hooks::Take(p);
+    if (Log) Log("head: %s", g_skinsReady ? "draws hooked, his shadow keeps it" : "draws not where expected - NOT hooked, his shadow has none");
+}
+
 static void ApplyHeadHide();
 static void* PoseUpdate(unsigned char* self, void* a, void* b, void* c) {
     // Here too: in some menus the turn hook, which also does this, does not run.
-    __try { if ((g_hideHead || g_headTaken) && IsPlayers(self)) ApplyHeadHide(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    __try { if ((g_hideHead || g_headTaken || g_headMode) && IsPlayers(self)) { if (g_headMode == HEAD_LEARN || g_headMode == HEAD_SPLIT) SeeSkin(*(unsigned char**)(self + 0x18), true); ApplyHeadHide(); } } __except (EXCEPTION_EXECUTE_HANDLER) {}
     AcquireSRWLockExclusive(&g_rigLock);
     __try { if (g_movedN) GiveBack(*(unsigned char**)(self + 0x18)); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     ReleaseSRWLockExclusive(&g_rigLock);
@@ -3316,8 +3513,7 @@ static void InstallShots() {
     if (Log) Log("shots: %s", ok ? "hooked" : "not where expected - NOT hooked, spells go the way he faces");
 }
 
-static void InstallCamera() {
-    SwapSlot(RVA_FOLLOW_SLOT4, RVA_FOLLOW_UPDATE, (void*)&FollowUpdate, (void**)&g_followUpdate, "camera: eyes");
+static void InstallCamera() {    SwapSlot(RVA_FOLLOW_SLOT4, RVA_FOLLOW_UPDATE, (void*)&FollowUpdate, (void**)&g_followUpdate, "camera: eyes");
     SwapSlot(RVA_INGAME_SLOT4, RVA_INGAME_UPDATE, (void*)&IngameUpdate, (void**)&g_ingameUpdate, "camera: aiming view");
     SwapSlot(RVA_DRAWN_POSE_SLOT4, RVA_DRAWN_POSE_UPDATE, (void*)&PoseUpdate, (void**)&g_poseUpdate, "arms: drawn pose");
     SwapSlot(RVA_HELD_SLOT4, RVA_HELD_UPDATE, (void*)&HeldUpdate, (void**)&g_heldUpdate, "arms: held weapon");
@@ -3503,6 +3699,17 @@ static void NoteTurnSelf(void* self) {
             }
             g_steering = false;
             g_haveLastB0 = false;
+            g_forceStrafe = 0;
+            return;
+        }
+
+        // The equipment screen and the like: he is the game's, as in third person.
+        if (g_viewNow == VIEW_MENU) {
+            if (g_ownLockMode) {
+                __try { *((unsigned char*)obj + 0x119) = 0; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                g_ownLockMode = false;
+            }
+            g_steering = g_haveLastB0 = g_bodyLocked = g_haveTurnPrev = g_sprintOn = false;
             g_forceStrafe = 0;
             return;
         }
@@ -4191,9 +4398,19 @@ static void ApplyHeadHide() {
     // whenever the eyes were not put in his head just now.
     g_inMenu = InMenu() || !g_viewOurs;
     const bool ours = !g_inMenu && GetTickCount64() - g_eyesPlacedMs <= 150;
-    if (player != g_headOf) { g_headOf = player; g_headTaken = false; }
+    if (player != g_headOf) { g_headOf = player; g_headTaken = false; g_headMode = HEAD_SHOWN; }
     __try {
-        if (g_hideHead && ours) {
+        if (!g_hideHead || !ours) g_headMode = HEAD_SHOWN;
+        else if (g_headMode == HEAD_SHOWN) {
+            ForgetSkins(); g_headSince = GameFrame(); g_headMode = g_skinsReady ? HEAD_LEARN : HEAD_OLD;
+        } else if (g_headMode == HEAD_LEARN) {
+            // The bones follow within a frame or two; the first few may still be whole.
+            const int frames = GameFrame() - g_headSince;
+            if (frames < 0) g_headSince = GameFrame();
+            else if (frames >= 8 && SkinsLearned()) g_headMode = HEAD_SPLIT;
+            else if (frames >= 60) { g_headMode = HEAD_OLD; if (Log) Log("head: none of his %d drawn pieces lost a bone - gone from his shadow too", g_skinN); }
+        }
+        if (g_headMode == HEAD_LEARN || g_headMode == HEAD_OLD) {
             if (!g_headTaken) {
                 g_headOriginal = *v;
                 // Never capture a NaN as "the original" - if a previous write
@@ -4411,6 +4628,7 @@ void Init(unsigned long long moduleBase, void (*log)(const char*, ...)) {
     InstallPartDrawHook();
     InstallCamera();
     InstallShots();
+    InstallSkins();
     InstallMoveHook();
     // InstallVelHook() is NOT installed: easing his velocity put a sideways
     // lurch-and-return into the camera on every mouse movement while moving
@@ -4477,6 +4695,8 @@ void SetHeadCamera(bool on, float bias) {
 }
 
 void SetThirdPerson(float side) { g_side3 = Clamp(side, -1.5f, 1.5f); }
+
+int GameView() { return g_viewNow; }
 
 bool ShowReticle() {
     return g_pivotFromBody && g_viewHave && !g_inMenu && !g_aimView && g_natural < 0.5f && GetTickCount64() - g_eyesPlacedMs <= 150;
@@ -4726,6 +4946,9 @@ static void ReportMotion() {
     Log("empty hands: %ld, %.0f deg down, now %.0f | as animated: %ld frames (%.2f) | shots %ld, aimed %ld, turned %.0f deg, whose %d how %d | camera to the side %ld | view %d camera %d",
         InterlockedExchange(&g_emptyFrames, 0), g_fistWas * 57.3f, g_fistNow * 57.3f, InterlockedExchange(&g_naturalFrames, 0), g_natural, g_shots, g_shotsAimed, g_shotTurn * 57.3f, g_shotWhose, g_shotHow,
         InterlockedExchange(&g_sideFrames, 0), g_viewNow, g_cameraNow);
+    Log("head: %s, taken out of %ld draws, left in %ld shadow draws | menu views %ld, turned %ld frames, %.0f deg",
+        g_headMode == HEAD_SPLIT ? "his view only" : g_headMode == HEAD_SHOWN ? "shown" : g_headMode == HEAD_LEARN ? "learning" : "gone everywhere",
+        InterlockedExchange(&g_headAway, 0), InterlockedExchange(&g_headLit, 0), g_menuViews, InterlockedExchange(&g_menuFrames, 0), g_menuTurn * 57.3f);
     Log("wrists: extra bend %.0f deg, now %.0f | two hands %.2f | menu %d", g_wristWas * 57.3f, g_wristNow * 57.3f, g_twoHands, (int)g_inMenu);
 }
 
@@ -4756,7 +4979,7 @@ void Shutdown() {
     RemoveDirHook();
     RemoveVelHook();
     RemoveMoveHook();
-    Hooks::Take(g_shotPatch);
+    Hooks::Take(g_shotPatch); for (auto& p : g_skinPatch) Hooks::Take(p);
     RemoveCamera();
     RemoveHook();
 }

@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include "controls.h"
 #include "firstperson.h"
 #include "gameart.h"
 #include "hud.h"
@@ -92,6 +93,7 @@ struct Repeat { DWORD next = 0; bool was = false;
     }
 };
 struct Input { bool up, down, left, right, act, back, prev, next, moved, click, held; float mx, my; } in;
+bool g_ask = false, g_askHere = false;  // the keyboard question fills the window; it was asked for on the System page
 bool g_layout = false;                  // the HUD is being arranged, the window is away
 bool g_open = false, g_blocked = false, g_closing = false, g_padDriven = false, g_moving = false;
 int g_frames = 0, g_focus = 0, g_count = 0, g_lastCount = 0, g_tab = 0, g_drag = -1, g_px = 0;
@@ -106,7 +108,7 @@ int g_edit = -1, g_editLen = 0; char g_editBuf[16]; char g_typed = 0; bool g_edi
 const DWORD kText = 0xFFFFFFFF, kOff = 0xFF969696;                  // the two text colors it uses
 const float WIN_X = -66.4f, WIN_Y = -66.5f, WIN_W = 908, WIN_H = 552, FULL_H = 597, ROW_X = 51.2f, ROW_H = 28.9f, ROWS_Y = 90;
 const float BOX_X0 = ROW_X + 355.3f, BOX_X1 = ROW_X + 703, BAR_X0 = ROW_X + 356.5f, BAR_X1 = ROW_X + 701.5f, BOX_MID = ROW_X + 529;
-const float TAB_W = 75, TAB_X = 388 - TAB_W * 2.5f;
+const float TAB_W = 75, TAB_X = 388 - TAB_W * 3;
 DWORD PM(DWORD c) { const DWORD a = c >> 24; return a == 255 ? c : a << 24 | ((c >> 16 & 255) * a / 255) << 16 | ((c >> 8 & 255) * a / 255) << 8 | (c & 255) * a / 255; }
 DWORD Tint(float a, float light = 1) { const DWORD A = (DWORD)(a * 255 + 0.5f), c = (DWORD)(a * light * 255 + 0.5f); return A << 24 | c << 16 | c << 8 | c; }
 float X(float ax) { return floorf(g_x + (ax - WIN_X) * g_s + 0.5f); }
@@ -207,7 +209,8 @@ void FinishClose() {
 }
 void SetOpen(bool open) {
     if (open == g_open) return;
-    g_open = open; g_layout = false; g_capture = nullptr; g_drag = g_edit = -1; g_moving = false;
+    if (!open && g_ask && keyboardPreset == 0) { keyboardPreset = 2; SettingChanged("Keyboard Preset"); }      // closed is no
+    g_open = open; g_layout = g_ask = false; g_capture = nullptr; g_drag = g_edit = -1; g_moving = false;
     if (open) {
         g_closing = false; g_frames = 0; g_focusAt = GetTickCount(); Window::HoldInput(true); g_holdFor = 0;
         if (gameart::Ok()) { pSetOwnCursor(1); g_cursorFor = 10; }
@@ -216,8 +219,13 @@ void SetOpen(bool open) {
     Log("menu: %s", open ? "opened" : "closed");
 }
 
-const char* const kTabs[] = { "Camera", "First Person", "Viewmodel", "HUD", "System" };
-const int TABS = 5;
+const struct { int* key; const char* name; } kKeys[] = { { &menuKey, "Menu Key" }, { &firstPersonToggleKey, "First Person Key" }, { &kickKey, "Kick Key" },
+    { &hotkey[0], "Hotkey 1 Key" }, { &hotkey[1], "Hotkey 2 Key" }, { &hotkey[2], "Hotkey 3 Key" }, { &hotkey[3], "Hotkey 4 Key" },
+    { &hotkey[4], "Hotkey 5 Key" }, { &hotkey[5], "Hotkey 6 Key" }, { &hotkey[6], "Hotkey 7 Key" }, { &hotkey[7], "Hotkey 8 Key" } };
+volatile bool g_taken = false; volatile ULONGLONG g_takenAt = 0;
+
+const char* const kTabs[] = { "Camera", "First Person", "Viewmodel", "HUD", "Hotkeys", "System" };
+const int TABS = 6;
 void ShowTab(int t) { g_glow[t].pressed = GetTickCount(); if (t != g_tab) { g_tab = t; g_focus = 0; g_edit = g_drag = -1; } }
 
 // ---- a frame -----------------------------------------------------------------------
@@ -231,7 +239,9 @@ bool Begin() {
     AfterClose();
     const bool busy = !g_open && !g_blocked && (pIsInputBlocked() || pIsLoaderUIOpen());
     if (!busy && !g_capture && (pKeyPressed(menuKey) || sticks)) { SetOpen(!g_open); g_padDriven = sticks; }
-    MenuReadsKeys();
+    static ULONGLONG askedAt = 0;
+    if (!busy && !g_open && !g_blocked && !g_closing && gameart::g_ready && gameart::Ok() && Controls::AskNow()) { SetOpen(true); g_ask = true; g_askHere = false; g_focus = 0; askedAt = GetTickCount64(); g_padDriven = hasPad && (pad.buttons || pad.lt || pad.rt); }
+    MenuReadsKeys(); g_taken = busy || g_open || g_blocked; g_takenAt = GetTickCount64();
     if (!g_open) {
         if (!busy && !g_blocked && pKeyPressed(firstPersonToggleKey)) { firstPersonActive = !firstPersonActive; Log("first person: %s", firstPersonActive ? "ON" : "off"); }
         return false;
@@ -251,8 +261,7 @@ bool Begin() {
         else if (pKeyPressed(VK_ESCAPE) || (edge & 0x2000)) g_capture = nullptr;
         else for (int vk = 8; vk < 255; ++vk) {
             if (vk == VK_F1 || vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN || !pKeyPressed(vk)) continue;
-            int* other = g_capture == &menuKey ? &firstPersonToggleKey : &menuKey;
-            if (*other == vk) { *other = *g_capture; SettingChanged(other == &menuKey ? "Menu Key" : "First Person Key"); }     // the two trade places
+            for (const auto& k : kKeys) if (k.key != g_capture && *k.key == vk) { *k.key = *g_capture; SettingChanged(k.name); }     // the two trade places
             *g_capture = vk; SettingChanged(g_captureKey); g_capture = nullptr; break;
         }
     } else {
@@ -268,6 +277,8 @@ bool Begin() {
             in.prev = pKeyPressed(VK_PRIOR) || (edge & 0x100); in.next = pKeyPressed(VK_NEXT) || pKeyPressed(VK_TAB) || (edge & 0x200);
         }
     }
+    if (g_ask && !g_askHere && GetTickCount64() - askedAt < 600) in.act = in.back = false;          // it came by itself: a key on its way down is not an answer
+    if (in.back && g_ask && g_askHere) { g_ask = in.back = false; g_focus = 0; }
     if (in.back && !g_layout) { SetOpen(false); return false; }
     int mx = 0, my = 0; pGetMouse(&mx, &my); static int wx = 0, wy = 0, px0 = 0, py0 = 0;
     in.moved = g_frames > 0 && (mx != wx || my != wy); wx = mx; wy = my; in.mx = (float)mx; in.my = (float)my;
@@ -275,14 +286,14 @@ bool Begin() {
     if (edge || (hasPad && (v || h) && !g_padDriven)) { g_padDriven = true; px0 = mx; py0 = my; }
     if (g_padDriven && abs(mx - px0) + abs(my - py0) < 12) in.moved = false;         // a nudge is not the mouse taking over
     if (in.moved || in.click) g_padDriven = false;
-    if (g_capture) in.click = in.held = in.moved = false;
+    if (g_capture || (g_ask && !g_askHere && GetTickCount64() - askedAt < 600)) in.click = in.held = in.moved = false;
     if (g_frames < 2) ++g_frames;
     if (!in.held) { g_drag = -1; g_moving = false; }
     if (g_layout) { Arrange(W, H); return false; }
     g_lastCount = g_count;
     if (g_lastCount > 0) { if (in.up) g_focus = (g_focus + g_lastCount - 1) % g_lastCount; if (in.down) g_focus = (g_focus + 1) % g_lastCount; }
-    if (in.next) ShowTab((g_tab + 1) % TABS); if (in.prev) ShowTab((g_tab + TABS - 1) % TABS);
-    g_count = 0; g_help = nullptr; PulseAt(g_tab * 100 + g_focus);
+    if (!g_ask) { if (in.next) ShowTab((g_tab + 1) % TABS); if (in.prev) ShowTab((g_tab + TABS - 1) % TABS); }
+    g_count = 0; g_help = nullptr; PulseAt((g_ask ? 50 : g_tab) * 100 + g_focus);
 
     // the window
     const float w = WIN_W * g_s, ht = FULL_H * g_s;
@@ -292,7 +303,8 @@ bool Begin() {
     if (!Put(gameart::kWindow, WIN_X, WIN_Y)) { Rect(X(-30), Y(-45), X(806), Y(465), 0xF0171514); Rect(X(-3), Y(-34), X(778), Y(-6), 0xFF24465A); }
     Put(gameart::kSideRule, -13.5f, 0); Put(gameart::kSideRule, 770.3f, 0); Put(gameart::kFootRule, -2.5f, 432.9f); Put(gameart::kFootRule, 330.8f, 432.9f);
     Put(gameart::kTitleIcon, -0.6f, -31.6f);
-    char title[48]; snprintf(title, sizeof title, "Configurator: %s", kTabs[g_tab]); Say(g_title, X(31), Y(-20) - pTextHeightFont(g_title) * 0.5f, kText, title);
+    char title[48]; if (g_ask) strcpy(title, "Keyboard & Mouse Setup"); else snprintf(title, sizeof title, "Configurator: %s", kTabs[g_tab]); Say(g_title, X(31), Y(-20) - pTextHeightFont(g_title) * 0.5f, kText, title);
+    if (g_ask) { g_cy = 36; return true; }
     // the pages, in the settings screen's own strip
     for (int t = 0; t < TABS; ++t) {
         const float a = TAB_X + t * TAB_W;
@@ -387,6 +399,13 @@ void KeyRow(const char* label, int* key, const char* name, const char* help) {
     if (!g_capture && ((r.clicked && in.mx >= X(BOX_X0)) || (r.focused && in.act))) { ClaimAll(); g_capture = key; g_captureKey = name; g_captureArmed = false; }
 }
 
+// A row that only tells.
+void Info(const char* label, const char* value) {
+    Row r = {}; r.at = g_cy; g_cy += ROW_H;
+    if (Put(gameart::kPlate, ROW_X - 50.3f, r.at + 0.5f)) { Put(gameart::kPlateMid, ROW_X + 106.7f, r.at + 0.5f, true, 0xFFFFFFFF, 68); Put(gameart::kPlate, ROW_X + 174.5f, r.at + 0.5f, true); }
+    Say(g_font, X(ROW_X - 36), Y(r.at + 16.2f) - g_px * 0.5f, kText, label); Box(r, false); Middle(r, kText, value);
+}
+
 // The strip the game writes its help and buttons on.
 float g_hint = 0;
 void Hint(int id, const char* key, const char* what) {
@@ -409,7 +428,7 @@ void Pointer() {
 void End() {
     if (g_focus >= g_count && g_count) g_focus = g_count - 1;
     Strip(g_capture ? "Press the key to assign. Esc cancels." : g_help);
-    Hint(gameart::kBtnA, "Enter:", "Select"); Hint(gameart::kBtnPad, "Arrow Keys:", "Adjust"); if (!g_padDriven) Hint(0, "Tab:", "Next Page"); Hint(gameart::kBtnB, "Esc:", "Close");
+    Hint(gameart::kBtnA, "Enter:", "Select"); Hint(gameart::kBtnPad, "Arrow Keys:", "Adjust"); if (!g_padDriven && !g_ask) Hint(0, "Tab:", "Next Page"); Hint(gameart::kBtnB, "Esc:", g_ask && g_askHere ? "Back" : "Close");
     Pointer();
 }
 
@@ -533,9 +552,46 @@ void HudPage() {
         for (int i = 0; i < Hud::COUNT; ++i) { Set({ &hudX[i], kHudKeys[i].x }, 0); Set({ &hudY[i], kHudKeys[i].y }, 0); }
     }
 }
+// One key, one spell or item. The choice is what he has attuned and in his quick
+// item slots: only those can be taken in hand at once.
+const char* const kHotItem[Controls::HOTKEYS] = { "Hotkey 1 Item", "Hotkey 2 Item", "Hotkey 3 Item", "Hotkey 4 Item", "Hotkey 5 Item", "Hotkey 6 Item", "Hotkey 7 Item", "Hotkey 8 Item" };
+void HotkeyRow(int i, const Controls::Choice* c, int n) {
+    char label[48]; snprintf(label, sizeof label, "Hotkey %d  (%s)", i + 1, hotkey[i] == VK_OEM_3 ? "`" : KeyName(hotkey[i]).c_str());
+    const Row r = Place(label, true, n ? "Left / Right: choose a spell or item.   Enter: set the key." : "Attune a spell or fill a quick item slot to choose it here.");
+    const bool wait = g_capture == &hotkey[i]; int& id = hotkeyItem[i];
+    const int dir = wait || g_capture ? 0 : (r.focused && in.right) - (r.focused && in.left) + r.arrow;
+    if (dir) {
+        int ids[32], count = 0, at = 0; ids[count++] = 0;
+        bool have = !id; for (int k = 0; k < n; ++k) have |= c[k].id == id;
+        if (!have) ids[count++] = id;
+        for (int k = 0; k < n && count < 32; ++k) ids[count++] = c[k].id;
+        for (int k = 0; k < count; ++k) if (ids[k] == id) at = k;
+        const int to = ids[(at + count + dir) % count]; if (to != id) { id = to; SettingChanged(kHotItem[i]); }
+    }
+    char name[56] = ""; if (id) { for (int k = 0; k < n; ++k) if (c[k].id == id) strcpy_s(name, c[k].name); if (!name[0]) Controls::HotkeyName(i, name, sizeof name); if (!name[0]) strcpy_s(name, "Assigned"); }
+    Box(r, true); Middle(r, id || wait ? kText : kOff, wait ? "Press a Key" : id ? name : "None"); Glow(r);
+    if (!g_capture && ((r.clicked && !r.arrow && in.mx >= X(BOX_X0)) || (r.focused && in.act))) { ClaimAll(); g_capture = &hotkey[i]; g_captureKey = kKeys[3 + i].name; g_captureArmed = false; }
+}
+void HotkeysPage() {
+    static Controls::Choice c[24]; const int n = Controls::Choices(c, 24);
+    KeyRow("Kick", &kickKey, "Kick Key", "Kicks or guard breaks with the weapon in your main hand.");
+    for (int i = 0; i < Controls::HOTKEYS; ++i) HotkeyRow(i, c, n);
+    if (Button("Restore Defaults", "Restore", "Clears every hotkey and sets the keys back to 1 through 8."))
+        for (int i = 0; i < Controls::HOTKEYS; ++i) { hotkey[i] = '1' + i; hotkeyItem[i] = 0; SettingChanged(kKeys[3 + i].name); SettingChanged(kHotItem[i]); }
+}
+void AskPage() {
+    Info("Two-Hand Weapon", "Left Alt"); Info("Interact", "E"); Info("Use Item", "C"); Info("Jump", "Space"); Info("Roll / Sprint", "Left Shift"); Info("Kick", "F");
+    Info("Switch Right Weapon", "Ctrl + Mouse Wheel Up"); Info("Switch Left Weapon", "Ctrl + Mouse Wheel Down"); Info("Equipment", "Tab"); Info("Back", "Q or Esc");
+    g_cy += 8; bool done = false;
+    if (Button("Use These Controls?", "Yes", "Sets the game's own key bindings. You can change them in the game's options.")) { Controls::UseRecommended(); done = true; }
+    if (!done && Button("Keep Your Current Controls?", "Keep", "Changes nothing. You can switch later on the System page.")) { if (keyboardPreset == 0) { keyboardPreset = 2; SettingChanged("Keyboard Preset"); } done = true; }
+    if (!done) return;
+    if (g_askHere) { g_ask = false; g_focus = 0; } else SetOpen(false);
+}
 void SystemPage() {
     KeyRow("Toggle First Person", &firstPersonToggleKey, "First Person Key", "Switches between first-person and third-person view.");
     KeyRow("Open Configurator", &menuKey, "Menu Key", "Opens this menu. On a controller, press both sticks.");
+    if (Button("Recommended Controls", "View", "Modern keyboard and mouse controls for the game.")) { g_ask = g_askHere = true; g_focus = 0; }
     if (Toggle("Borderless Window", &borderlessWindow, "Fills the screen without exclusive fullscreen. Restart the game after turning it on.")) SettingChanged("Borderless");
     if (Toggle("Double Click Fix", &doubleClickFix, "Registers every click when you attack quickly.")) SettingChanged("Double Click Fix");
     bool log = enableLog && firstPersonProbe;
@@ -551,6 +607,8 @@ void Reticle() {
 }
 } // namespace
 
+bool MenuTakesKeys() { return g_taken && GetTickCount64() - g_takenAt < 500; }
+
 extern "C" __declspec(dllexport) void LoaderMod_Init(void*) {
     Resolve(); if (!g_ok) return;
     const HANDLE t = CreateThread(nullptr, 0, [](LPVOID) -> DWORD { gameart::Ok(); return 0; }, nullptr, 0, nullptr);
@@ -560,7 +618,7 @@ extern "C" __declspec(dllexport) void LoaderMod_OnDrawUI(void) {
     if (!g_ok) return;
     gameart::Pump(pRegisterSprite); Reticle();
     if (!Begin()) return;
-    if (g_tab == 0) CameraPage(); else if (g_tab == 1) FirstPersonPage(); else if (g_tab == 2) ViewmodelPage(); else if (g_tab == 3) HudPage(); else SystemPage();
+    if (g_ask) AskPage(); else if (g_tab == 0) CameraPage(); else if (g_tab == 1) FirstPersonPage(); else if (g_tab == 2) ViewmodelPage(); else if (g_tab == 3) HudPage(); else if (g_tab == 4) HotkeysPage(); else SystemPage();
     End();
 }
 extern "C" __declspec(dllexport) void LoaderMod_Shutdown(void) { if (g_ok && g_blocked) { SetOpen(false); FinishClose(); pSetOwnCursor(0); Window::HoldInput(false); } }

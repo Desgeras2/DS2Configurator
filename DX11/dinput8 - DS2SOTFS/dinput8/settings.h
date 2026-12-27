@@ -15,6 +15,8 @@ extern float viewmodelFOV, viewmodelRight, viewmodelUp, viewmodelForward;
 extern float dualWieldSpacing, dualWieldAngle;
 extern float hudScale, hudMargin, hudX[6], hudY[6];     // hud.h names the six
 extern int   firstPersonToggleKey, menuKey;
+extern int   kickKey, hotkey[8], hotkeyItem[8];         // a key each, and the item or spell it selects (0 none)
+extern int   keyboardPreset, keyboardBefore;           // 0 not asked, 1 recommended controls, 2 his own; the bindings they replaced
 
 // Saved a moment after the last change: only that key's line in the file is
 // rewritten, everything else in it stays as it is.
@@ -22,6 +24,7 @@ void SettingChanged(const char* key);
 // The menu reads the first person key itself while the loader draws it; this
 // tells the other thread to leave the key alone.
 void MenuReadsKeys();
+bool MenuTakesKeys();                 // the menu or the loader's own window has the keyboard
 void Log(const char* fmt, ...);
 std::string GameDirectory();          // with its last backslash
 

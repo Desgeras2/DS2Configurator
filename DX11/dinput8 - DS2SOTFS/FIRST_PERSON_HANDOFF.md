@@ -1,6 +1,27 @@
 # DS2 SOTFS first person - handoff (2026-09-25)
 
-## Update, December 27, 2026, evening (read this first)
+## Update, December 27, 2026, late night (read this first)
+Installed build A2899962 (the Early DLL is unchanged). BBE235E0 before it was played: its kick is in, its Next/Previous
+keys were not what was wanted, its equipment screen fix did not work, and his shadow had no head. This one is tested
+outside the game only, but on the game's own code: the test copies the exe into memory and runs the hooked functions.
+
+- **Kick** (`controls.cpp`, offsets at its top) goes in where the game reads its buttons (0x364E49): a queued light
+  attack that 0x396680 answers with "guard break" (0x10, two-handed 0x11). A weapon without one does nothing.
+- **Hotkeys**: 8 keys, each for one spell or item (`Hotkey n Key`, `Hotkey n Item` = the item's id). The key presses the
+  game's own next-item or next-spell button with the bag's index set one slot before the wanted one. Only what is
+  attuned or in a quick item slot can be chosen. Bag: [[[[exe+0x16148F0]+0xA8]+0x10]+0x10]+0x10.
+- **Keyboard question**: once, 6 s into the world and 2 s standing still (`Keyboard Preset` = 0). Yes changes the game's
+  own bindings on its thread (hook 0xB08660, through 0xB084F0). `Keyboard Before` is a hash of the bindings it changed.
+  Also on the System page, Recommended Controls. Tab (Equipment) and Esc (one step back in menus) are the mod's,
+  hooks 0xB09B5B and vtable slot 0x10B6808, only while the preset is 1.
+- **Equipment screen** (`FaceHim`, `firstperson.cpp`): view 8 of the InGame camera operator. Its finished picture is
+  turned around him until it is in front of his face. The hands-off lock is let go there. Third person is untouched.
+- **Head** (`HeadAway`): the head is hidden for a few frames to learn which bones of which pieces go with it. After that
+  the game keeps a real head and only the draws for his own view get bones without it. Passes 2 to 0x1E are shadow
+  passes. Hooks 0x2F2780, 0x2F1910, 0x2F3016. If nothing is learned in 60 frames, the old way: gone everywhere.
+- **Not known until it is played:** all of the above but the kick. Log lines: `controls:`, `hotkeys:`, `keyboard:`,
+  `head:`. Turn on System, Debug Logging.
+## Update, December 27, 2026, evening
 Installed build B121E52A plus `DLLMods\Early\DS2ConfiguratorEarly.dll`. The build before it, 9F51972A, was played and
 liked. This one is tested outside the game only.
 

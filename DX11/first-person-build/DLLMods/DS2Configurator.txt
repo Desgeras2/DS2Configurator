@@ -53,6 +53,30 @@ HUD Edge Margin = 1
 Menu Key = `
 First Person Key = V
 
+# A kick on a key of its own.
+Kick Key = C
+
+# One key, one spell or item. Easiest to choose in the menu, Hotkeys page. Item is the game's own number, 0 = none.
+Hotkey 1 Key = 1
+Hotkey 1 Item = 0
+Hotkey 2 Key = 2
+Hotkey 2 Item = 0
+Hotkey 3 Key = 3
+Hotkey 3 Item = 0
+Hotkey 4 Key = 4
+Hotkey 4 Item = 0
+Hotkey 5 Key = 5
+Hotkey 5 Item = 0
+Hotkey 6 Key = 6
+Hotkey 6 Item = 0
+Hotkey 7 Key = 7
+Hotkey 7 Item = 0
+Hotkey 8 Key = 8
+Hotkey 8 Item = 0
+
+# 0 = the game asks once about keyboard and mouse controls, 1 = the recommended ones, 2 = your own.
+Keyboard Preset = 0
+
 # Writes DS2Configurator.log next to this file. Set both to False when done testing.
 Log = True
 First Person Probe = True
