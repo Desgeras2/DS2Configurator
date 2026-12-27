@@ -123,6 +123,15 @@ void SetHands(float below, float wristDegrees);
 void SetFieldOfView(float vertical);         // radians; keeps the neck out of any view
 void SetFeel(float bob, float sway, float smoothing, bool late);
 
+// The hands and weapon alone: their own vertical field of view (radians, below
+// zero for the camera's), and where they are held, moved right, up and ahead of
+// where they rest (meters).
+void SetViewmodel(float vertical, float right, float up, float ahead);
+
+// A weapon in each hand, at rest: how far apart the hands are (meters) and how
+// far each weapon is turned to its own side (degrees).
+void SetDualWield(float apart, float degrees);
+
 // Drive the camera's Height from the head bone every frame, on the game
 // thread, so the view sits at his eyes and moves with the animation. `bias`
 // is added to the eye height in meters.

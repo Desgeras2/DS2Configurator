@@ -1,0 +1,27 @@
+// The settings the menu changes. They live in dllmain.cpp, which reads them from
+// DS2Configurator.txt and applies them; the menu writes the variable, then calls
+// SettingChanged with the key's name in that file.
+#pragma once
+#include <string>
+
+extern float customFOV, firstPersonFOV, cameraDistance, customHeight, followRate;
+extern bool  disableAutoRotation, cutsceneLetterboxing, enableLog, firstPersonProbe;
+extern bool  firstPersonView, firstPersonActive;
+extern float firstPersonArmFollow, firstPersonLookDownLean, firstPersonWristBend;
+extern float firstPersonHeadBob, firstPersonSway, firstPersonSmoothing;
+extern float viewmodelFOV, viewmodelRight, viewmodelUp, viewmodelForward;
+extern float dualWieldSpacing, dualWieldAngle;
+extern float hudScale, hudMargin, hudX[6], hudY[6];     // hud.h names the six
+extern int   firstPersonToggleKey, menuKey;
+
+// Saved a moment after the last change: only that key's line in the file is
+// rewritten, everything else in it stays as it is.
+void SettingChanged(const char* key);
+// The menu reads the first person key itself while the loader draws it; this
+// tells the other thread to leave the key alone.
+void MenuReadsKeys();
+void Log(const char* fmt, ...);
+std::string GameDirectory();          // with its last backslash
+
+std::string KeyName(int vk);          // "V", "F2", "`", "0xNN" for one without a name
+int KeyFromName(const std::string& name);   // 0 when it is none

@@ -1,5 +1,7 @@
 #include "pch.h"
 #include "firstperson.h"
+#include "hud.h"
+#include "settings.h"
 DWORD64 AOBScan(DWORD64,DWORD64,const BYTE*,const BYTE*,size_t);
 DWORD64 ResolveRIP(DWORD64,int,int);
 bool IsValidPointer(void*,size_t);
@@ -9,6 +11,7 @@ void HideLetterbox(DWORD64 lbPtrAddr);
 #include <string>
 #include <stdarg.h>
 #include <math.h>
+#include <vector>
 
 DWORD64 baseAddress = 0;
 HANDLE modThread = nullptr;
@@ -33,8 +36,8 @@ static std::string ModDirectory() {
     return path;
 }
 
-static void Log(const char* fmt, ...) {
-    if (!g_logReady || !g_log) return;
+void Log(const char* fmt, ...) {
+    if (!g_logReady || !g_log || !(enableLog || firstPersonProbe)) return;
     EnterCriticalSection(&g_logLock);
     va_list ap;
     va_start(ap, fmt);
@@ -201,6 +204,16 @@ float firstPersonHeadBob = 0.25f;
 float firstPersonSway = 1.0f;
 float firstPersonSmoothing = 1.0f;
 bool  firstPersonLateFix = true;
+// The hands and weapon alone: their own field of view (radians; below zero, the
+// camera's), and where they are held (meters from where they rest).
+float viewmodelFOV = -1.0f;
+float viewmodelRight = 0.0f, viewmodelUp = 0.0f, viewmodelForward = 0.0f;
+float dualWieldSpacing = 0.58f;                 // between the hands, meters
+float dualWieldAngle = 8.0f;                    // each weapon outward, degrees
+// The HUD: its size, how much of its distance to the screen's edges it keeps, and
+// where each element was dragged to (1280 x 720 units from its usual place).
+float hudScale = 1.0f, hudMargin = 1.0f, hudX[6] = {}, hudY[6] = {};
+int   menuKey = VK_OEM_3;                       // ` on a US keyboard
 
 // The camera's yaw, in radians, at +0x6CC of the camera ORIENTATION object.
 //
@@ -235,6 +248,115 @@ bool  firstPersonLateFix = true;
 // instrLen is the full instruction length (7 for 48 8B 05 xx xx xx xx),
 // dispOffset is the byte offset of the 4-byte displacement within the instruction.
 /*moved*/
+
+// --- keys by name --------------------------------------------------------------
+static const struct { int vk; const char* name; } KEY_NAMES[] = {
+    { VK_OEM_3, "`" }, { VK_OEM_MINUS, "-" }, { VK_OEM_PLUS, "=" }, { VK_OEM_4, "[" }, { VK_OEM_6, "]" }, { VK_OEM_5, "\\" },
+    { VK_OEM_1, ";" }, { VK_OEM_7, "'" }, { VK_OEM_COMMA, "," }, { VK_OEM_PERIOD, "." }, { VK_OEM_2, "/" },
+    { VK_TAB, "Tab" }, { VK_SPACE, "Space" }, { VK_RETURN, "Enter" }, { VK_BACK, "Backspace" }, { VK_CAPITAL, "Caps Lock" },
+    { VK_INSERT, "Insert" }, { VK_DELETE, "Delete" }, { VK_HOME, "Home" }, { VK_END, "End" }, { VK_PRIOR, "Page Up" }, { VK_NEXT, "Page Down" },
+    { VK_UP, "Up" }, { VK_DOWN, "Down" }, { VK_LEFT, "Left" }, { VK_RIGHT, "Right" }, { VK_PAUSE, "Pause" }, { VK_SCROLL, "Scroll Lock" },
+    { VK_LSHIFT, "Left Shift" }, { VK_RSHIFT, "Right Shift" }, { VK_LCONTROL, "Left Ctrl" }, { VK_RCONTROL, "Right Ctrl" },
+    { VK_LMENU, "Left Alt" }, { VK_RMENU, "Right Alt" }, { VK_MULTIPLY, "Num *" }, { VK_ADD, "Num +" }, { VK_SUBTRACT, "Num -" },
+    { VK_DECIMAL, "Num ." }, { VK_DIVIDE, "Num /" }, { VK_NUMLOCK, "Num Lock" } };
+std::string KeyName(int vk) {
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return std::string(1, (char)vk);
+    char b[16];
+    if (vk >= VK_F1 && vk <= VK_F24) { sprintf(b, "F%d", vk - VK_F1 + 1); return b; }
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) { sprintf(b, "Num %d", vk - VK_NUMPAD0); return b; }
+    for (const auto& k : KEY_NAMES) if (k.vk == vk) return k.name;
+    sprintf(b, "0x%02X", vk & 0xFF); return b;
+}
+int KeyFromName(const std::string& name) {
+    if (name.size() > 2 && name[0] == '0' && (name[1] == 'x' || name[1] == 'X')) { int v = (int)strtol(name.c_str(), nullptr, 16); return v > 7 && v < 255 ? v : 0; }
+    for (int vk = 8; vk < 255; vk++) if (_stricmp(KeyName(vk).c_str(), name.c_str()) == 0) return vk;
+    return 0;
+}
+
+std::string GameDirectory() {
+    char over[MAX_PATH] = { 0 };                // the tests run outside the game
+    if (GetEnvironmentVariableA("DS2CONFIGURATOR_GAME", over, MAX_PATH)) return std::string(over) + "\\";
+    char exe[MAX_PATH] = { 0 }; GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    std::string p = exe; return p.substr(0, p.find_last_of('\\') + 1);
+}
+
+// --- saving what the menu changed ------------------------------------------------
+//
+// Only the changed keys' own lines are rewritten, so his comments, his order and
+// keys this mod does not know stay in the file. It is written beside it first and
+// then put in place whole.
+static CRITICAL_SECTION g_saveLock;
+static struct SaveLockInit { SaveLockInit() { InitializeCriticalSection(&g_saveLock); } } g_saveLockInit;
+static std::vector<std::string> g_changed;
+static ULONGLONG g_changedAt = 0;
+static volatile LONGLONG g_menuReads = 0;
+void MenuReadsKeys() { InterlockedExchange64(&g_menuReads, (LONGLONG)GetTickCount64()); }
+
+static const struct { const char* key; float* number; bool* flag; bool flipped; int* vk; } SAVED[] = {
+    { "FOV", &customFOV }, { "First Person FOV", &firstPersonFOV }, { "Distance", &cameraDistance }, { "Height", &customHeight }, { "Follow Rate", &followRate },
+    { "Camera Auto Rotation", nullptr, &disableAutoRotation, true }, { "Cutscene Letterboxing", nullptr, &cutsceneLetterboxing },
+    { "First Person View", nullptr, &firstPersonView }, { "Log", nullptr, &enableLog }, { "First Person Probe", nullptr, &firstPersonProbe },
+    { "First Person Arm Follow", &firstPersonArmFollow }, { "First Person Look Down Lean", &firstPersonLookDownLean }, { "First Person Wrist Bend", &firstPersonWristBend },
+    { "First Person Head Bob", &firstPersonHeadBob }, { "First Person Sway", &firstPersonSway }, { "First Person Smoothing", &firstPersonSmoothing },
+    { "First Person Viewmodel FOV", &viewmodelFOV }, { "First Person Hands Right", &viewmodelRight }, { "First Person Hands Up", &viewmodelUp }, { "First Person Hands Forward", &viewmodelForward },
+    { "First Person Dual Wield Spacing", &dualWieldSpacing }, { "First Person Dual Wield Angle", &dualWieldAngle },
+    { "HUD Scale", &hudScale }, { "HUD Edge Margin", &hudMargin },
+    { "HUD Health X", &hudX[0] }, { "HUD Health Y", &hudY[0] },
+    { "HUD Status Effects X", &hudX[1] }, { "HUD Status Effects Y", &hudY[1] },
+    { "HUD Equipment X", &hudX[2] }, { "HUD Equipment Y", &hudY[2] },
+    { "HUD Souls X", &hudX[3] }, { "HUD Souls Y", &hudY[3] },
+    { "HUD Boss Health X", &hudX[4] }, { "HUD Boss Health Y", &hudY[4] },
+    { "HUD Status Buildup X", &hudX[5] }, { "HUD Status Buildup Y", &hudY[5] },
+    { "First Person Key", nullptr, nullptr, false, &firstPersonToggleKey }, { "Menu Key", nullptr, nullptr, false, &menuKey } };
+
+void SettingChanged(const char* key) {
+    EnterCriticalSection(&g_saveLock);
+    bool have = false;
+    for (const auto& k : g_changed) have |= k == key;
+    if (!have) g_changed.push_back(key);
+    g_changedAt = GetTickCount64();
+    LeaveCriticalSection(&g_saveLock);
+}
+
+static std::string Trimmed(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t\r"), b = s.find_last_not_of(" \t\r");
+    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+}
+
+static bool HasUnsaved() { EnterCriticalSection(&g_saveLock); bool r = !g_changed.empty(); LeaveCriticalSection(&g_saveLock); return r; }
+
+static void SaveChanged(bool now) {
+    std::vector<std::string> keys;
+    EnterCriticalSection(&g_saveLock);
+    if (!g_changed.empty() && (now || GetTickCount64() - g_changedAt > 400)) keys.swap(g_changed);
+    LeaveCriticalSection(&g_saveLock);
+    if (keys.empty()) return;
+    const std::string path = ModDirectory() + "DS2Configurator.txt", fresh = path + ".new";
+    std::vector<std::string> lines;
+    { std::ifstream f(path); std::string l; while (std::getline(f, l)) { if (!l.empty() && l.back() == '\r') l.pop_back(); lines.push_back(l); } }
+    size_t end = lines.size();                  // new keys go above the notes the file ends with
+    for (size_t i = 0; i < lines.size(); i++) if (Trimmed(lines[i]) == "# Default Settings") { end = i; break; }
+    for (const auto& key : keys) for (const auto& s : SAVED) {
+        if (key != s.key) continue;
+        char v[32];
+        if (s.number) sprintf(v, "%.4g", *s.number);
+        else if (s.flag) strcpy(v, *s.flag != s.flipped ? "True" : "False");
+        else strcpy(v, KeyName(*s.vk).c_str());
+        const std::string line = key + " = " + v;
+        bool put = false;
+        for (auto& l : lines) {
+            const size_t eq = l.find('=');
+            if (l.empty() || l[0] == '#' || eq == std::string::npos || Trimmed(l.substr(0, eq)) != key) continue;
+            l = line; put = true;               // a key given twice: the last one counts, so all are set
+        }
+        if (!put) { lines.insert(lines.begin() + end, line); end++; }
+    }
+    bool good = false;
+    { std::ofstream f(fresh, std::ios::trunc); for (const auto& l : lines) f << l << '\n'; f.flush(); good = f.good(); }
+    good = good && MoveFileExA(fresh.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    Log("settings: %d saved%s", (int)keys.size(), good ? "" : " - FAILED, kept for this run only");
+    if (good) { WIN32_FILE_ATTRIBUTE_DATA d; if (GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &d)) lastConfigWrite = d.ftLastWriteTime; }
+}
 
 bool HasConfigChanged() {
     WIN32_FILE_ATTRIBUTE_DATA fileData;
@@ -271,7 +393,8 @@ void LoadConfig() {
         std::string valueStr = line.substr(equalPos + 1);
         valueStr.erase(0, valueStr.find_first_not_of(" \t"));
         valueStr.erase(valueStr.find_last_not_of(" \t") + 1);
-        if      (keyStr == "FOV")                   { try { customFOV      = std::stof(valueStr); } catch (...) {} }
+        if (keyStr.compare(0, 4, "HUD ") == 0) { for (const auto& s : SAVED) if (keyStr == s.key) try { *s.number = std::stof(valueStr); } catch (...) {} }
+        else if (keyStr == "FOV")                   { try { customFOV      = std::stof(valueStr); } catch (...) {} }
         else if (keyStr == "First Person FOV")      { try { firstPersonFOV = std::stof(valueStr); } catch (...) {} }
         else if (keyStr == "Distance")              { try { cameraDistance = std::stof(valueStr); } catch (...) {} }
         else if (keyStr == "Height")                { try { customHeight   = std::stof(valueStr); } catch (...) {} }
@@ -302,6 +425,14 @@ void LoadConfig() {
         else if (keyStr == "First Person Sway")       { try { firstPersonSway = std::stof(valueStr); } catch (...) {} }
         else if (keyStr == "First Person Smoothing")  { try { firstPersonSmoothing = std::stof(valueStr); } catch (...) {} }
         else if (keyStr == "First Person Turn With View") { firstPersonLateFix = !(valueStr == "False" || valueStr == "false"); }
+        else if (keyStr == "First Person Viewmodel FOV") { try { viewmodelFOV = std::stof(valueStr); } catch (...) {} }
+        else if (keyStr == "First Person Hands Right")   { try { viewmodelRight = std::stof(valueStr); } catch (...) {} }
+        else if (keyStr == "First Person Hands Up")      { try { viewmodelUp = std::stof(valueStr); } catch (...) {} }
+        else if (keyStr == "First Person Hands Forward") { try { viewmodelForward = std::stof(valueStr); } catch (...) {} }
+        else if (keyStr == "First Person Dual Wield Spacing") { try { dualWieldSpacing = std::stof(valueStr); } catch (...) {} }
+        else if (keyStr == "First Person Dual Wield Angle")   { try { dualWieldAngle = std::stof(valueStr); } catch (...) {} }
+        else if (keyStr == "First Person Key") { int vk = KeyFromName(valueStr); if (vk) firstPersonToggleKey = vk; }
+        else if (keyStr == "Menu Key")         { int vk = KeyFromName(valueStr); if (vk) menuKey = vk; }
         else if (keyStr == "First Person Eye Push")  { try { firstPersonEyePush = std::stof(valueStr); } catch (...) {} }
         else if (keyStr == "First Person Action Gap")  { try { firstPersonActionGap = std::stof(valueStr); } catch (...) {} }
         else if (keyStr == "First Person Action Hold") { try { firstPersonActionHold = (int)std::stof(valueStr); } catch (...) {} }
@@ -360,10 +491,10 @@ void ApplyNOPs() {
 
 void UpdateCamera() {
     if (!baseAddress) return;
-    if (HasConfigChanged()) {
-        LoadConfig();
-        ApplyNOPs();
-    }
+    // The menu's changes are saved first: the file must not be read back over them.
+    SaveChanged(false);
+    if (!HasUnsaved() && HasConfigChanged()) LoadConfig();
+    ApplyNOPs();
 
     if (!camPtrAddr) return;
     DWORD64* basePtr = (DWORD64*)camPtrAddr;
@@ -477,6 +608,7 @@ DWORD WINAPI MonitorThreadProc(LPVOID lpParam) {
         (nopAddr1 && nopAddr2 && nopAddr3) ? "found" : "NOT FOUND");
     ApplyNOPs();
 
+    Hud::Install(baseAddress, &Log);
     FirstPerson::Init(baseAddress, &Log);
     FirstPerson::SetFacingOffset(firstPersonOffset);
     FirstPerson::SetRequestOffset(firstPersonRequestOffset);
@@ -509,6 +641,9 @@ DWORD WINAPI MonitorThreadProc(LPVOID lpParam) {
                 if (fg) GetWindowThreadProcessId(fg, &pid);
                 active = (pid == GetCurrentProcessId());
             }
+            // While the loader draws the menu, the menu reads this key: the loader
+            // keeps it from GetAsyncKeyState when it holds the keyboard.
+            if (GetTickCount64() - (ULONGLONG)g_menuReads < 500) active = false;
             bool down = active &&
                         (GetAsyncKeyState(firstPersonToggleKey) & 0x8000) != 0;
             if (down && !wasDown) {
@@ -543,8 +678,11 @@ DWORD WINAPI MonitorThreadProc(LPVOID lpParam) {
         FirstPerson::SetActionYield(firstPersonActionGap, firstPersonActionHold);
         FirstPerson::SetArms(firstPersonArmRaise, firstPersonArmForward, firstPersonArmFollow, firstPersonLookDownLean);
         FirstPerson::SetHands(firstPersonHandDrop, firstPersonWristBend);
+        FirstPerson::SetDualWield(dualWieldSpacing, dualWieldAngle);
+        FirstPerson::SetViewmodel(viewmodelFOV, viewmodelRight, viewmodelUp, viewmodelForward);
         FirstPerson::SetFeel(firstPersonHeadBob, firstPersonSway, firstPersonSmoothing, firstPersonLateFix);
         FirstPerson::Poll();
+        Hud::Poll();
         Sleep(50);
     }
     return 0;
@@ -578,11 +716,13 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
             threadRunning = false;
             WaitForSingleObject(modThread, 1000);
             CloseHandle(modThread);
+            SaveChanged(true);
         }
         // Put the vtable back before the module goes away: leaving our own
         // function pointers in the game's vtable after this DLL unloads is a
         // call into freed memory the next time the player turns.
         FirstPerson::Shutdown();
+        Hud::Remove();
         break;
     }
     return TRUE;

@@ -1,0 +1,512 @@
+// THE CONFIGURATOR'S MENU: opens with ` (or both sticks pressed in), drawn in
+// the game's own window, letters, icons and buttons (gameart.h).
+//
+// One row has the focus. Up / Down choose, Left / Right change, Enter or Space
+// act, Tab or Page Up / Down change the page, Esc or the key closes. D-pad or
+// left stick, A, B, LB / RB do the same. The mouse points, clicks and drags; a
+// number can be typed on a slider. The title bar drags the window.
+//
+// It is drawn by D3-Loader v2 (Game\d3d11.dll): the loader calls the two
+// LoaderMod_ functions at the end of this file every frame. While the menu is
+// open the loader keeps the keyboard and mouse from the game, and the game's
+// own controller reads are answered as a controller at rest. Without the loader
+// the rest of the mod works as before, from the text file.
+#include <windows.h>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include "gameart.h"
+#include "hud.h"
+#include "settings.h"
+
+namespace {
+#define CALLS(X) X(DrawRect) X(DrawRectRounded) X(DrawRectRoundedOutline) X(DrawTextFont) X(TextWidthFont) X(TextHeightFont) X(GetMouse) X(MouseDown) \
+    X(MousePressed) X(GetMouseWheel) X(KeyPressed) X(KeyDown) X(SetModHotkeys) X(PushInputBlock) X(PopInputBlock) X(RegisterSprite) X(RegisterFontAtlas) \
+    X(DrawSpriteUV) X(SetOwnCursor) X(IsLoaderUIOpen) X(IsInputBlocked)
+#define X(n) decltype(&Loader_##n) p##n = nullptr;
+CALLS(X)
+#undef X
+bool g_ok = false;
+
+// ---- the controller ------------------------------------------------------------
+struct Pad { WORD buttons; BYTE lt, rt; SHORT lx, ly, rx, ry; };
+struct PadState { DWORD packet; Pad pad; };
+typedef DWORD(WINAPI* XGetFn)(DWORD, PadState*);
+XGetFn g_xReal = nullptr, g_xNext[2] = {};
+volatile bool g_padBlocked = false;
+DWORD Rest(DWORD r, PadState* st) {
+    if (r == 0 && st && g_padBlocked) { memset(&st->pad, 0, sizeof st->pad); st->packet ^= 0x80000000u; }
+    return r;
+}
+DWORD WINAPI XGet0(DWORD user, PadState* st) { return Rest(g_xNext[0](user, st), st); }
+DWORD WINAPI XGet1(DWORD user, PadState* st) { return Rest(g_xNext[1](user, st), st); }
+
+// The game's import slots for XInputGetState (by name, or ordinal 100, the one
+// with the Guide button), found by the address they hold.
+void InstallPad() {
+    HMODULE x = GetModuleHandleA("XINPUT1_3.dll");
+    if (!x) { Log("menu: no XINPUT1_3.dll - the menu has no controller"); return; }
+    const FARPROC want[2] = { GetProcAddress(x, "XInputGetState"), GetProcAddress(x, (LPCSTR)100) };
+    g_xReal = (XGetFn)want[0]; if (!g_xReal) return;
+    int hooked = 0;
+    __try {
+        BYTE* base = (BYTE*)GetModuleHandleA(nullptr);
+        const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + ((const IMAGE_DOS_HEADER*)base)->e_lfanew);
+        const DWORD at = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+        for (const IMAGE_IMPORT_DESCRIPTOR* d = (const IMAGE_IMPORT_DESCRIPTOR*)(base + at); at && d->Name; ++d) {
+            if (_strnicmp((const char*)(base + d->Name), "XINPUT", 6)) continue;
+            for (void** slot = (void**)(base + d->FirstThunk); *slot; ++slot) for (int i = 0; i < 2; ++i) {
+                if (!want[i] || *slot != (void*)want[i]) continue;
+                DWORD old; if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) continue;
+                g_xNext[i] = (XGetFn)*slot; *slot = i ? (void*)&XGet1 : (void*)&XGet0;
+                VirtualProtect(slot, sizeof(void*), old, &old); ++hooked; break;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    Log("menu: controller %s", hooked ? "ready (the game ignores it while the menu is open)" : "read, but the game sees it too while the menu is open");
+}
+// The controller in use. An empty slot is slow to ask, so one is tried every half second.
+bool PadNow(Pad& p) {
+    static int slot = -1, next = 0; static DWORD at = 0;
+    if (!g_xReal) return false;
+    PadState s = {};
+    if (slot < 0) {
+        if (GetTickCount() - at < 500) return false;
+        at = GetTickCount(); const int t = next; next = (next + 1) % 4;
+        if (g_xReal(t, &s) != 0) return false;
+        slot = t;
+    } else if (g_xReal(slot, &s) != 0) { slot = -1; return false; }
+    p = s.pad; return true;
+}
+
+// ---- state -----------------------------------------------------------------------
+struct Repeat { DWORD next = 0; bool was = false;
+    bool Fire(bool down) {
+        const DWORD now = GetTickCount();
+        if (!down) { was = false; return false; }
+        if (!was) { was = true; next = now + 350; return true; }
+        if ((long)(now - next) >= 0) { next = now + 50; return true; }
+        return false;
+    }
+};
+struct Input { bool up, down, left, right, act, back, prev, next, moved, click, held; float mx, my; } in;
+bool g_layout = false;                  // the HUD is being arranged, the window is away
+bool g_open = false, g_blocked = false, g_closing = false, g_padDriven = false, g_moving = false;
+int g_frames = 0, g_focus = 0, g_count = 0, g_lastCount = 0, g_tab = 0, g_drag = -1, g_px = 0;
+float g_s = 1, g_x = 0, g_y = 0, g_posX = -1, g_posY = -1, g_grabX = 0, g_grabY = 0, g_cy = 0;
+LoaderFont g_font = 0, g_title = 0;
+const char* g_help = nullptr;
+int* g_capture = nullptr; const char* g_captureKey = nullptr; bool g_captureArmed = false;
+int g_edit = -1, g_editLen = 0; char g_editBuf[16]; char g_typed = 0; bool g_editEnter = false, g_editEsc = false;
+
+// The settings screen's own measures: it is laid out 720 high, its first row's
+// corner is 0,0, and rows are 28.9 apart.
+const DWORD kText = 0xFFFFFFFF, kOff = 0xFF969696;                  // the two text colors it uses
+const float WIN_X = -66.4f, WIN_Y = -66.5f, WIN_W = 908, WIN_H = 552, FULL_H = 597, ROW_X = 51.2f, ROW_H = 28.9f, ROWS_Y = 90;
+const float BOX_X0 = ROW_X + 355.3f, BOX_X1 = ROW_X + 703, BAR_X0 = ROW_X + 356.5f, BAR_X1 = ROW_X + 701.5f, BOX_MID = ROW_X + 529;
+const float TAB_W = 75, TAB_X = 388 - TAB_W * 2.5f;
+DWORD PM(DWORD c) { const DWORD a = c >> 24; return a == 255 ? c : a << 24 | ((c >> 16 & 255) * a / 255) << 16 | ((c >> 8 & 255) * a / 255) << 8 | (c & 255) * a / 255; }
+DWORD Tint(float a, float light = 1) { const DWORD A = (DWORD)(a * 255 + 0.5f), c = (DWORD)(a * light * 255 + 0.5f); return A << 24 | c << 16 | c << 8 | c; }
+float X(float ax) { return floorf(g_x + (ax - WIN_X) * g_s + 0.5f); }
+float Y(float ay) { return floorf(g_y + (ay - WIN_Y) * g_s + 0.5f); }
+void Rect(float x0, float y0, float x1, float y1, DWORD c) { pDrawRect(x0, y0, x1, y1, PM(c)); }
+float Wide(LoaderFont f, const char* t) { return (float)pTextWidthFont(f, t); }
+// Letters over the leather, with the thin shadow the game gives its own.
+void Say(LoaderFont f, float x, float y, DWORD c, const char* t) {
+    x = floorf(x); y = floorf(y); const float d = max(1.0f, floorf(1.2f * g_s));
+    pDrawTextFont(f, x + d, y + d, 0xB0000000, t); pDrawTextFont(f, x, y, PM(c), t);
+}
+void SayMid(LoaderFont f, float x, float y, DWORD c, const char* t) { Say(f, x - Wide(f, t) * 0.5f, y - pTextHeightFont(f) * 0.5f, c, t); }
+bool Art(int id, float x0, float y0, float x1, float y1, DWORD tint = 0xFFFFFFFF, bool mirror = false) {
+    const LoaderSprite s = gameart::Get(id, pRegisterSprite); if (!s) return false;
+    const gameart::Piece& p = gameart::Mine().p[id]; const float u = 0.5f / p.w, v = 0.5f / p.h;
+    pDrawSpriteUV(x0, y0, x1, y1, mirror ? 1 - u : u, v, mirror ? u : 1 - u, 1 - v, s, tint); return true;
+}
+// A piece at its place on the settings screen, its own size unless told.
+bool Put(int id, float ax, float ay, bool mirror = false, DWORD tint = 0xFFFFFFFF, float w = 0, float h = 0) {
+    const gameart::Set& s = gameart::Mine(); if (!s.ok) return false;
+    const gameart::Piece& p = s.p[id]; return Art(id, X(ax), Y(ay), X(ax + (w ? w : p.w)), Y(ay + (h ? h : p.h)), tint, mirror);
+}
+// The first `part` of a bar.
+bool Part(int id, float x0, float y0, float x1, float y1, float part) {
+    const LoaderSprite s = gameart::Get(id, pRegisterSprite); if (!s) return false;
+    const gameart::Piece& p = gameart::Mine().p[id]; const float u = 0.5f / p.w, v = 0.5f / p.h, to = X(x0 + (x1 - x0) * part);
+    if (to > X(x0)) pDrawSpriteUV(X(x0), Y(y0), to, Y(y1), u, v, u + (1 - 2 * u) * part, 1 - v, s, 0xFFFFFFFF);
+    return true;
+}
+DWORD Pulse() { const float a = 0.82f + 0.18f * sinf(GetTickCount() * 0.005f); return Tint(a); }
+
+bool Screen(float& W, float& H) {
+    static HWND w = nullptr; DWORD pid = 0; const HWND f = GetForegroundWindow();
+    if (f && GetWindowThreadProcessId(f, &pid) && pid == GetCurrentProcessId()) w = f;
+    RECT rc; if (!w || !GetClientRect(w, &rc) || rc.right < 320 || rc.bottom < 240) return false;
+    W = (float)rc.right; H = (float)rc.bottom; return true;
+}
+
+void Resolve() {
+    HMODULE h = GetModuleHandleA("d3d11.dll"); if (!h) return;
+#define X(n) p##n = (decltype(p##n))GetProcAddress(h, "Loader_" #n); g_ok = g_ok && p##n;
+    g_ok = true; CALLS(X)
+#undef X
+    if (!g_ok) { Log("menu: this loader has no drawing calls - no menu, the text file still works"); return; }
+    unsigned char keys[] = { VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_SPACE, VK_ESCAPE, VK_PRIOR, VK_NEXT, VK_TAB, VK_BACK, VK_DELETE, VK_OEM_MINUS, VK_SUBTRACT,
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9 };
+    pSetModHotkeys(keys, (int)sizeof keys);
+    InstallPad();
+}
+void Claim(int vk) { static int was[2] = {}; static int n = 0; if (vk == was[0] || vk == was[1] || vk < 8 || vk > 254) return; was[n++ & 1] = vk; const unsigned char k = (unsigned char)vk; pSetModHotkeys(&k, 1); }
+void ClaimAll() {
+    static bool done = false; if (done) return; done = true;
+    unsigned char all[256]; int n = 0; for (int vk = 8; vk < 255; ++vk) if (vk != VK_F1) all[n++] = (unsigned char)vk;
+    pSetModHotkeys(all, n);
+}
+
+// The game's input is held until the key that closed the menu is up again: let
+// go at once, the game would read that Esc or B itself.
+void FinishClose() {
+    if (g_blocked) {
+        pPopInputBlock(); g_blocked = false;
+        // a modifier let go while the loader held the keyboard would stay down for the game
+        const BYTE mods[] = { VK_LMENU, VK_RMENU, VK_LCONTROL, VK_RCONTROL, VK_LSHIFT, VK_RSHIFT };
+        for (BYTE vk : mods) if (!pKeyDown(vk)) keybd_event(vk, (BYTE)MapVirtualKeyA(vk, MAPVK_VK_TO_VSC), KEYEVENTF_KEYUP, 0);
+    }
+    g_padBlocked = false; g_closing = false;
+}
+void SetOpen(bool open) {
+    if (open == g_open) return;
+    g_open = open; g_layout = false; g_capture = nullptr; g_drag = g_edit = -1; g_moving = false;
+    if (open) { g_closing = false; g_frames = 0; if (!g_blocked) { pPushInputBlock(); g_blocked = true; } g_padBlocked = true; }
+    else { g_closing = true; pSetOwnCursor(0); }
+    Log("menu: %s", open ? "opened" : "closed");
+}
+
+const char* const kTabs[] = { "Camera", "First Person", "Viewmodel", "HUD", "Controls" };
+const int TABS = 5;
+void ShowTab(int t) { if (t != g_tab) { g_tab = t; g_focus = 0; g_edit = g_drag = -1; } }
+
+// ---- a frame -----------------------------------------------------------------------
+void Arrange(float W, float H);
+bool Begin() {
+    Pad pad = {}; const bool hasPad = PadNow(pad);
+    static WORD padWas = 0; const WORD edge = pad.buttons & ~padWas;
+    const bool sticks = (pad.buttons & 0xC0) == 0xC0 && (padWas & 0xC0) != 0xC0; padWas = pad.buttons;
+    Claim(menuKey); Claim(firstPersonToggleKey);
+    if (g_closing && !pKeyDown(VK_ESCAPE) && !pKeyDown(menuKey) && !(pad.buttons & 0x20C0)) FinishClose();
+    const bool busy = !g_open && !g_blocked && (pIsInputBlocked() || pIsLoaderUIOpen());
+    if (!busy && !g_capture && (pKeyPressed(menuKey) || sticks)) { SetOpen(!g_open); g_padDriven = sticks; }
+    MenuReadsKeys();
+    if (!g_open) {
+        if (!busy && !g_blocked && pKeyPressed(firstPersonToggleKey)) { firstPersonActive = !firstPersonActive; Log("first person: %s", firstPersonActive ? "ON" : "off"); }
+        return false;
+    }
+    float W, H; if (!Screen(W, H)) return false;
+    g_s = min(H / 720.0f, min((W - 8) / WIN_W, (H - 8) / FULL_H));
+    const int px = (int)(22 * g_s + 0.5f);
+    if (px != g_px) { g_px = px; g_font = gameart::Font(px, pRegisterSprite, pRegisterFontAtlas); g_title = gameart::Font((int)(25 * g_s + 0.5f), pRegisterSprite, pRegisterFontAtlas); }
+    // input
+    static Repeat rU, rD, rL, rR; in = {};
+    const int x = abs((int)pad.lx), y = abs((int)pad.ly); const bool v = y > 16000 && y >= x, h = x > 16000 && x > y;
+    g_typed = 0; g_editEnter = g_editEsc = false;
+    if (g_capture) {
+        // the press that chose the row comes up first
+        bool any = false; for (int vk = 8; vk < 255 && !any; ++vk) any = vk != VK_F1 && pKeyDown(vk);
+        if (!g_captureArmed) g_captureArmed = !any;
+        else if (pKeyPressed(VK_ESCAPE) || (edge & 0x2000)) g_capture = nullptr;
+        else for (int vk = 8; vk < 255; ++vk) {
+            if (vk == VK_F1 || vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN || !pKeyPressed(vk)) continue;
+            int* other = g_capture == &menuKey ? &firstPersonToggleKey : &menuKey;
+            if (*other == vk) { *other = *g_capture; SettingChanged(other == &menuKey ? "Menu Key" : "First Person Key"); }     // the two trade places
+            *g_capture = vk; SettingChanged(g_captureKey); g_capture = nullptr; break;
+        }
+    } else {
+        for (int k = 0; k <= 9 && !g_typed; ++k) if (pKeyPressed('0' + k) || pKeyPressed(VK_NUMPAD0 + k)) g_typed = (char)('0' + k);
+        if (!g_typed && (pKeyPressed(VK_OEM_MINUS) || pKeyPressed(VK_SUBTRACT))) g_typed = '-';
+        if (g_edit >= 0) {
+            if (!g_typed && (pKeyPressed(VK_BACK) || pKeyPressed(VK_DELETE))) g_typed = '\b';
+            g_editEnter = pKeyPressed(VK_RETURN) || (edge & 0x1000); g_editEsc = pKeyPressed(VK_ESCAPE) || (edge & 0x2000);
+        } else {
+            in.up = rU.Fire(pKeyDown(VK_UP) || (pad.buttons & 1) || (v && pad.ly > 0)); in.down = rD.Fire(pKeyDown(VK_DOWN) || (pad.buttons & 2) || (v && pad.ly < 0));
+            in.left = rL.Fire(pKeyDown(VK_LEFT) || (pad.buttons & 4) || (h && pad.lx < 0)); in.right = rR.Fire(pKeyDown(VK_RIGHT) || (pad.buttons & 8) || (h && pad.lx > 0));
+            in.act = pKeyPressed(VK_RETURN) || pKeyPressed(VK_SPACE) || (edge & 0x1000); in.back = pKeyPressed(VK_ESCAPE) || (edge & 0x2000);
+            in.prev = pKeyPressed(VK_PRIOR) || (edge & 0x100); in.next = pKeyPressed(VK_NEXT) || pKeyPressed(VK_TAB) || (edge & 0x200);
+        }
+    }
+    if (in.back && !g_layout) { SetOpen(false); return false; }
+    int mx = 0, my = 0; pGetMouse(&mx, &my); static int wx = 0, wy = 0, px0 = 0, py0 = 0;
+    in.moved = g_frames > 0 && (mx != wx || my != wy); wx = mx; wy = my; in.mx = (float)mx; in.my = (float)my;
+    in.click = pMousePressed(0) != 0; in.held = pMouseDown(0) != 0;
+    if (edge || (hasPad && (v || h) && !g_padDriven)) { g_padDriven = true; px0 = mx; py0 = my; }
+    if (g_padDriven && abs(mx - px0) + abs(my - py0) < 12) in.moved = false;         // a nudge is not the mouse taking over
+    if (in.moved || in.click) g_padDriven = false;
+    if (g_capture) in.click = in.held = in.moved = false;
+    if (g_frames < 2) ++g_frames;
+    if (!in.held) { g_drag = -1; g_moving = false; }
+    if (g_layout) { Arrange(W, H); return false; }
+    g_lastCount = g_count;
+    if (g_lastCount > 0) { if (in.up) g_focus = (g_focus + g_lastCount - 1) % g_lastCount; if (in.down) g_focus = (g_focus + 1) % g_lastCount; }
+    if (in.next) ShowTab((g_tab + 1) % TABS); if (in.prev) ShowTab((g_tab + TABS - 1) % TABS);
+    g_count = 0; g_help = nullptr;
+
+    // the window
+    const float w = WIN_W * g_s, ht = FULL_H * g_s;
+    if (in.click && in.mx >= X(-2) && in.mx < X(778) && in.my >= Y(-34) && in.my < Y(-6)) { g_moving = true; g_grabX = in.mx - g_x; g_grabY = in.my - g_y; in.click = false; }
+    if (g_moving) { g_posX = (in.mx - g_grabX + w * 0.5f) / W; g_posY = (in.my - g_grabY + ht * 0.5f) / H; }
+    g_x = floorf(max(0.0f, min((g_posX < 0 ? 0.5f : g_posX) * W - w * 0.5f, W - w))); g_y = floorf(max(0.0f, min((g_posY < 0 ? 0.5f : g_posY) * H - ht * 0.5f, H - ht)));
+    if (!Put(gameart::kWindow, WIN_X, WIN_Y)) { Rect(X(-30), Y(-45), X(806), Y(465), 0xF0171514); Rect(X(-3), Y(-34), X(778), Y(-6), 0xFF24465A); }
+    Put(gameart::kSideRule, -13.5f, 0); Put(gameart::kSideRule, 770.3f, 0); Put(gameart::kFootRule, -2.5f, 432.9f); Put(gameart::kFootRule, 330.8f, 432.9f);
+    Put(gameart::kTitleIcon, -0.6f, -31.6f);
+    char title[48]; snprintf(title, sizeof title, "Configurator: %s", kTabs[g_tab]); Say(g_title, X(31), Y(-20) - pTextHeightFont(g_title) * 0.5f, kText, title);
+    // the pages, in the settings screen's own strip
+    for (int t = 0; t < TABS; ++t) {
+        const float a = TAB_X + t * TAB_W;
+        if (in.click && in.mx >= X(a) && in.mx < X(a + TAB_W) && in.my >= Y(0) && in.my < Y(86)) { ShowTab(t); in.click = false; }
+        if (!Put(gameart::kSlot, a - 1, -1.2f)) SayMid(g_font, X(a + 37), Y(43), t == g_tab ? kText : kOff, kTabs[t]);
+        else { const gameart::Piece& p = gameart::Mine().p[gameart::kCam + t]; Put(gameart::kCam + t, a + 37.5f - p.w * 0.5f, 42.5f - p.h * 0.5f); }
+        if (t == g_tab) Put(gameart::kSlotGlow, a - 3, -3.9f, false, Pulse());
+    }
+    Put(gameart::kStripEnd, TAB_X - 17, -1.5f, true); Put(gameart::kStripEnd, TAB_X + TAB_W * TABS - 3.5f, -1.5f);
+    if (g_padDriven) { Put(gameart::kBtnLB, TAB_X - 52, 30); Put(gameart::kBtnRB, TAB_X + TAB_W * TABS + 22, 30); }
+    g_cy = ROWS_Y;
+    return true;
+}
+
+struct Row { float at; bool focused, clicked, over; int index, arrow; };
+void Middle(const Row& r, DWORD c, const char* t) { SayMid(g_font, X(BOX_MID), Y(r.at + 16.2f), c, t); }
+// A row: the name on its plate, the value in its box, arrows when it has choices.
+Row Place(const char* label, bool arrows, const char* help) {
+    Row r = {}; r.at = g_cy; g_cy += ROW_H; r.index = g_count++;
+    r.over = in.mx >= X(ROW_X - 50) && in.mx < X(ROW_X + 722) && in.my >= Y(r.at + 1.5f) && in.my < Y(r.at + 1.5f + ROW_H);
+    if (r.over && (in.moved || in.click) && g_drag < 0 && !g_moving && !g_capture && g_edit < 0) g_focus = r.index;
+    r.focused = r.index == g_focus; r.clicked = r.over && in.click; if (r.focused) g_help = help;
+    if (arrows && r.clicked) r.arrow = in.mx >= X(ROW_X + 334) && in.mx < X(BOX_X0) ? -1 : in.mx >= X(BOX_X1) ? 1 : 0;
+    if (Put(gameart::kPlate, ROW_X - 50.3f, r.at + 0.5f)) {
+        Put(gameart::kPlateMid, ROW_X + 106.7f, r.at + 0.5f, true, 0xFFFFFFFF, 68); Put(gameart::kPlate, ROW_X + 174.5f, r.at + 0.5f, true);
+    } else Rect(X(ROW_X - 50), Y(r.at + 2), X(ROW_X + 331), Y(r.at + 30), 0x60000000);
+    Say(g_font, X(ROW_X - 36), Y(r.at + 16.2f) - g_px * 0.5f, kText, label);
+    return r;
+}
+void Box(const Row& r, bool arrows) {
+    if (!Put(gameart::kBoxLine, ROW_X + 355.3f, r.at + 1.4f)) Rect(X(BOX_X0), Y(r.at + 2), X(BOX_X1), Y(r.at + 30), r.focused ? 0x90A04010 : 0x60000000);
+    Put(gameart::kBoxLine, ROW_X + 475.3f, r.at + 1.4f); Put(gameart::kBoxLine, ROW_X + 355.3f, r.at + 27.8f); Put(gameart::kBoxLine, ROW_X + 475.3f, r.at + 27.8f);
+    Put(gameart::kBoxSide, ROW_X + 355.3f, r.at + 1.6f); Put(gameart::kBoxSide, ROW_X + 699.6f, r.at + 1.6f);
+    if (arrows) {
+        Put(gameart::kArrow, ROW_X + 337.6f, r.at + 0.2f, true); Put(gameart::kArrow, ROW_X + 705.4f, r.at + 0.2f);
+        if (r.focused) { Put(gameart::kArrowGlow, ROW_X + 336, r.at + 1.2f, true, Pulse(), 16, 24); Put(gameart::kArrowGlow, ROW_X + 705.5f, r.at + 1.2f, false, Pulse(), 16, 24); }
+    }
+}
+// Last, as the game has it: the glow is added over the value.
+void Glow(const Row& r) { if (r.focused) Put(gameart::kGlow, ROW_X + 343.3f, r.at - 8.9f, false, Pulse(), 373, 49.2f); }
+
+bool Toggle(const char* label, bool* v, const char* help) {
+    const Row r = Place(label, true, help); const bool was = *v;
+    if (r.focused && (in.act || in.left || in.right)) *v = !*v;
+    if (r.clicked && in.mx >= X(ROW_X + 334)) *v = !*v;
+    Box(r, true); Middle(r, kText, *v ? "On" : "Off"); Glow(r);
+    return *v != was;
+}
+
+// `v` counts in steps the player sees (degrees, centimeters, percent); `unit` follows the number, `div` shows a decimal point.
+bool Slider(const char* label, int* v, int lo, int hi, int step, const char* unit, const char* help, int div = 1) {
+    const Row r = Place(label, true, help); const int was = *v;
+    const bool onBar = in.mx >= X(BOX_X0) && in.mx < X(BOX_X1);
+    if (g_edit != r.index) {
+        if (r.focused && g_typed && g_typed != '\b') { g_edit = r.index; g_editBuf[0] = g_typed; g_editBuf[1] = 0; g_editLen = 1; g_typed = 0; }
+        else if (r.focused && in.act && !g_padDriven) { g_edit = r.index; g_editLen = 0; g_editBuf[0] = 0; }
+    } else {
+        if (g_typed == '\b') { if (g_editLen) g_editBuf[--g_editLen] = 0; } else if (g_typed && g_editLen < 6) { g_editBuf[g_editLen++] = g_typed; g_editBuf[g_editLen] = 0; }
+        g_typed = 0;
+        if (g_editEsc) g_edit = -1;
+        else if (g_editEnter || in.click) { char* e = nullptr; const long n = strtol(g_editBuf, &e, 10); if (e != g_editBuf) *v = (int)max(-100000L, min(100000L, n)) * div; g_edit = -1; }
+    }
+    const bool editing = g_edit == r.index;
+    if (r.focused && editing) g_help = "Type a value and press Enter. Esc cancels.";
+    if (!editing) { if (r.focused && in.left) *v -= step; if (r.focused && in.right) *v += step; *v += r.arrow * step; }
+    if (!editing && r.clicked && onBar) g_drag = r.index;
+    if (g_drag == r.index && in.held) { float f = (in.mx - X(BAR_X0)) / (X(BAR_X1) - X(BAR_X0)); f = f < 0 ? 0 : f > 1 ? 1 : f; *v = lo + (int)floorf(f * (hi - lo) / step + 0.5f) * step; }
+    *v = *v < lo ? lo : *v > hi ? hi : *v;
+    const float f = (float)(*v - lo) / (hi - lo);
+    if (!Part(gameart::kTrack, BAR_X0, r.at + 4.6f, BAR_X1, r.at + 28.2f, 1)) Rect(X(BAR_X0), Y(r.at + 5), X(BAR_X1), Y(r.at + 28), 0xFF1C1C20);
+    if (!Part(gameart::kFill, BAR_X0, r.at + 4.6f, BAR_X1, r.at + 28.2f, f)) Rect(X(BAR_X0), Y(r.at + 5), X(BAR_X0 + (BAR_X1 - BAR_X0) * f), Y(r.at + 28), 0xFF7C1F2A);
+    Box(r, true);
+    char b[40];
+    if (editing) snprintf(b, sizeof b, "%s%s", g_editBuf, GetTickCount() / 500 % 2 ? " " : "|");
+    else if (div > 1) snprintf(b, sizeof b, "%.*f%s", div >= 100 ? 2 : 1, (double)*v / div, unit);
+    else snprintf(b, sizeof b, "%s%d%s", lo < 0 && *v > 0 ? "+" : "", *v, unit);
+    Middle(r, kText, b); Glow(r);
+    return *v != was;
+}
+
+bool Button(const char* label, const char* value, const char* help) {
+    const Row r = Place(label, false, help); Box(r, false); Middle(r, kText, value); Glow(r);
+    return (r.clicked && in.mx >= X(BOX_X0)) || (r.focused && in.act);
+}
+void KeyRow(const char* label, int* key, const char* name, const char* help) {
+    const Row r = Place(label, false, help); const bool wait = g_capture == key;
+    const std::string k = wait ? "Press a Key" : *key == VK_OEM_3 ? "`  ~" : KeyName(*key);
+    Box(r, false); Middle(r, kText, k.c_str()); Glow(r);
+    if (!g_capture && ((r.clicked && in.mx >= X(BOX_X0)) || (r.focused && in.act))) { ClaimAll(); g_capture = key; g_captureKey = name; g_captureArmed = false; }
+}
+
+// The strip the game writes its help and buttons on.
+float g_hint = 0;
+void Hint(int id, const char* key, const char* what) {
+    const float mid = Y(511);
+    if (g_padDriven) { const gameart::Piece& p = gameart::Mine().p[id]; const float b = floorf(24 * g_s), w = b * p.w / max(1, p.h); if (Art(id, g_hint, mid - floorf(b * 0.5f), g_hint + w, mid - floorf(b * 0.5f) + b)) g_hint += w + 5 * g_s; }
+    else { Say(g_font, g_hint, mid - g_px * 0.5f, kText, key); g_hint += Wide(g_font, key) + 2 * g_s; }
+    Say(g_font, g_hint, mid - g_px * 0.5f, kText, what); g_hint += Wide(g_font, what) + 26 * g_s;
+}
+void Strip(const char* help) {
+    if (Put(gameart::kHelp, -48.4f, 467.8f)) { Put(gameart::kHelpMid, 375.6f, 467.8f, true, 0xFFFFFFFF, 33.4f); Put(gameart::kHelpMid, 409, 467.8f, false, 0xFFFFFFFF, 33.4f); Put(gameart::kHelp, 442.4f, 467.8f, true); }
+    else Rect(X(-48), Y(468), X(866), Y(530), 0xE0000000);
+    if (help) Say(g_font, X(-5), Y(486) - g_px * 0.5f, kText, help);
+    g_hint = X(-5);
+}
+void Pointer() {
+    if (!gameart::Ok()) return;
+    pSetOwnCursor(1);
+    if (!g_padDriven && !pIsLoaderUIOpen()) { const float z = floorf(32 * max(1.0f, g_s / 1.5f)); Art(gameart::kPointer, in.mx, in.my, in.mx + z, in.my + z); }
+}
+void End() {
+    if (g_focus >= g_count && g_count) g_focus = g_count - 1;
+    Strip(g_capture ? "Press the key to assign. Esc cancels." : g_help);
+    Hint(gameart::kBtnA, "Enter:", "Select"); Hint(gameart::kBtnPad, "Arrow Keys:", "Adjust"); if (!g_padDriven) Hint(0, "Tab:", "Next Page"); Hint(gameart::kBtnB, "Esc:", "Close");
+    Pointer();
+}
+
+// ---- arranging the HUD ----------------------------------------------------------------
+// The window steps aside; each element has a box over it that is dragged or
+// nudged, and the game's own HUD moves along behind it.
+const struct { const char *x, *y; } kHudKeys[Hud::COUNT] = { { "HUD Health X", "HUD Health Y" }, { "HUD Status Effects X", "HUD Status Effects Y" }, { "HUD Equipment X", "HUD Equipment Y" },
+    { "HUD Souls X", "HUD Souls Y" }, { "HUD Boss Health X", "HUD Boss Health Y" }, { "HUD Status Buildup X", "HUD Status Buildup Y" } };
+void MoveElement(int i, float dx, float dy, float W, float H) {         // in pixels; at least half of it stays on the screen
+    float b[4], ux, uy; Hud::Box(i, W, H, b, ux, uy); const float hw = (b[2] - b[0]) * 0.5f, hh = (b[3] - b[1]) * 0.5f;
+    dx = max(-hw - b[0], min(W - hw - b[0], dx)); dy = max(-hh - b[1], min(H - hh - b[1], dy));
+    const float x = floorf(hudX[i] + dx / ux + 0.5f), y = floorf(hudY[i] + dy / uy + 0.5f);
+    if (x != hudX[i]) { hudX[i] = x; SettingChanged(kHudKeys[i].x); }
+    if (y != hudY[i]) { hudY[i] = y; SettingChanged(kHudKeys[i].y); }
+}
+void Arrange(float W, float H) {
+    static int pick = 0; static float atX = 0, atY = 0;                 // where in the box it was taken
+    if (in.back || in.act) { g_layout = false; return; }
+    float b[Hud::COUNT][4], ux, uy; int over = -1; float size = 1e12f;
+    for (int i = 0; i < Hud::COUNT; ++i) {
+        Hud::Box(i, W, H, b[i], ux, uy); const float a = (b[i][2] - b[i][0]) * (b[i][3] - b[i][1]);
+        if (in.mx >= b[i][0] && in.mx < b[i][2] && in.my >= b[i][1] && in.my < b[i][3] && a < size) { over = i; size = a; }     // two on one spot: the smaller
+    }
+    if (g_drag < 0 && over >= 0 && (in.moved || in.click)) pick = over;
+    if (in.click && over >= 0) { g_drag = over; atX = in.mx - b[over][0]; atY = in.my - b[over][1]; }
+    if (in.next) pick = (pick + 1) % Hud::COUNT; if (in.prev) pick = (pick + Hud::COUNT - 1) % Hud::COUNT;
+    if (g_drag >= 0) MoveElement(g_drag, in.mx - atX - b[g_drag][0], in.my - atY - b[g_drag][1], W, H);
+    else {
+        Hud::Box(pick, W, H, b[pick], ux, uy); const float dx = (float)(in.right - in.left) * 2 * ux, dy = (float)(in.down - in.up) * 2 * uy;
+        if (dx || dy) MoveElement(pick, dx, dy, W, H);
+        if (pKeyPressed(VK_DELETE)) { hudX[pick] = hudY[pick] = 0; SettingChanged(kHudKeys[pick].x); SettingChanged(kHudKeys[pick].y); }
+    }
+    const float t = max(2.0f, floorf(3 * g_s));
+    for (int n = 1; n <= Hud::COUNT; ++n) {                              // the chosen one last, over the others
+        const int i = (pick + n) % Hud::COUNT; float q[4]; Hud::Box(i, W, H, q, ux, uy); for (float& v : q) v = floorf(v + 0.5f);
+        Rect(q[0], q[1], q[2], q[3], i == pick ? 0x28000000 : 0x58000000);
+        const float mid = floorf((q[0] + q[2]) * 0.5f);
+        if (!Art(gameart::kBoxLine, q[0], q[1], mid, q[1] + t)) { Rect(q[0], q[1], q[2], q[1] + 2, 0xFF8C7B55); Rect(q[0], q[3] - 2, q[2], q[3], 0xFF8C7B55); }
+        Art(gameart::kBoxLine, mid, q[1], q[2], q[1] + t, 0xFFFFFFFF, true); Art(gameart::kBoxLine, q[0], q[3] - t, mid, q[3]); Art(gameart::kBoxLine, mid, q[3] - t, q[2], q[3], 0xFFFFFFFF, true);
+        Art(gameart::kBoxSide, q[0], q[1], q[0] + t, q[3]); Art(gameart::kBoxSide, q[2] - t, q[1], q[2], q[3]);
+        if (i == pick) { const float gx = (q[2] - q[0]) * 0.035f, gy = (q[3] - q[1]) * 0.23f; Art(gameart::kGlow, q[0] - gx, q[1] - gy, q[2] + gx, q[3] + gy, Pulse()); }
+        SayMid(g_font, (q[0] + q[2]) * 0.5f, (q[1] + q[3]) * 0.5f, kText, Hud::Get(i).name);
+    }
+    // the help strip, above the middle where the HUD has nothing
+    g_x = floorf(W * 0.5f - (408.8f - WIN_X) * g_s); g_y = floorf(H * 0.32f - (499 - WIN_Y) * g_s);
+    Strip("Drag an element to move it. Changes are saved automatically.");
+    if (g_padDriven) { Hint(gameart::kBtnPad, "", "Move"); Hint(gameart::kBtnRB, "", "Next Element"); Hint(gameart::kBtnB, "", "Done"); }
+    else { Hint(0, "Arrow Keys:", "Move"); Hint(0, "Tab:", "Next"); Hint(0, "Delete:", "Reset"); Hint(0, "Esc:", "Done"); }
+    Pointer();
+}
+
+// ---- the pages ----------------------------------------------------------------------
+const float RAD = 0.01745329252f;
+int Deg(float r) { return (int)floorf(r / RAD + 0.5f); }
+int Num(float v, float k) { return (int)floorf(v * k + 0.5f); }
+struct Knob { float* v; const char* key; };
+bool Steps(const char* label, Knob k, float per, int lo, int hi, int step, const char* unit, const char* help, int div = 1) {
+    int n = Num(*k.v, per); if (!Slider(label, &n, lo, hi, step, unit, help, div)) return false;
+    *k.v = n / per; SettingChanged(k.key); return true;
+}
+bool Degrees(const char* label, Knob k, int lo, int hi, const char* help) {
+    int n = Deg(*k.v); if (!Slider(label, &n, lo, hi, 1, "\x7F", help)) return false;
+    *k.v = n * RAD; SettingChanged(k.key); return true;
+}
+void Set(Knob k, float v) { *k.v = v; SettingChanged(k.key); }
+
+void CameraPage() {
+    Degrees("Field of View", { &customFOV, "FOV" }, 30, 130, "Third-person field of view.");
+    Steps("Camera Distance", { &cameraDistance, "Distance" }, 100, 50, 1000, 10, " m", "Distance between the camera and your character.", 100);
+    Steps("Camera Height", { &customHeight, "Height" }, 100, 0, 300, 5, " m", "Height of the camera above the ground.", 100);
+    Steps("Camera Follow Speed", { &followRate, "Follow Rate" }, 1000, 5, 1000, 5, "", "How quickly the camera follows your character.");
+    bool turns = !disableAutoRotation;
+    if (Toggle("Auto-Rotate Camera", &turns, "Automatically rotates the camera behind your character.")) { disableAutoRotation = !turns; SettingChanged("Camera Auto Rotation"); }
+    if (Toggle("Cutscene Letterboxing", &cutsceneLetterboxing, "Shows black bars during cutscenes.")) SettingChanged("Cutscene Letterboxing");
+    if (Button("Restore Defaults", "Restore", "Restores the original game camera.")) {
+        Set({ &customFOV, "FOV" }, 0.768f); Set({ &cameraDistance, "Distance" }, 3.6f); Set({ &customHeight, "Height" }, 1.42f); Set({ &followRate, "Follow Rate" }, 0.065f);
+        disableAutoRotation = false; SettingChanged("Camera Auto Rotation"); cutsceneLetterboxing = true; SettingChanged("Cutscene Letterboxing");
+    }
+}
+void FirstPersonPage() {
+    static char help[96]; snprintf(help, sizeof help, "Enables first-person view. Shortcut: %s.", KeyName(firstPersonToggleKey).c_str());
+    if (Toggle("First-Person View", &firstPersonActive, help)) { firstPersonView = firstPersonActive; SettingChanged("First Person View"); }
+    float same = customFOV, *fov = firstPersonFOV > 0 ? &firstPersonFOV : &same; int n = Deg(*fov);
+    if (Slider("Field of View", &n, 40, 130, 1, "\x7F", "First-person field of view.")) { firstPersonFOV = n * RAD; SettingChanged("First Person FOV"); }
+    Steps("Head Bob", { &firstPersonHeadBob, "First Person Head Bob" }, 100, 0, 100, 5, "%", "Intensity of head movement while walking and running.");
+    Steps("Camera Smoothing", { &firstPersonSmoothing, "First Person Smoothing" }, 100, 0, 300, 10, "%", "Smooths the camera on stairs and uneven ground.");
+    Steps("Look-Down Offset", { &firstPersonLookDownLean, "First Person Look Down Lean" }, 100, 0, 40, 1, " cm", "Moves the camera forward when looking down.");
+    if (Button("Restore Defaults", "Restore", "Restores the default first-person settings.")) {
+        Set({ &firstPersonFOV, "First Person FOV" }, 1.536f); Set({ &firstPersonHeadBob, "First Person Head Bob" }, 0.25f);
+        Set({ &firstPersonSmoothing, "First Person Smoothing" }, 1.0f); Set({ &firstPersonLookDownLean, "First Person Look Down Lean" }, 0.14f);
+    }
+}
+void ViewmodelPage() {
+    // until it is set here, it is the first-person field of view
+    int n = max(50, min(120, Deg(viewmodelFOV > 0 ? viewmodelFOV : firstPersonFOV > 0 ? firstPersonFOV : customFOV)));
+    if (Slider("Viewmodel FOV", &n, 50, 120, 1, "\x7F", "Field of view for your hands and weapons only.")) { viewmodelFOV = n * RAD; SettingChanged("First Person Viewmodel FOV"); }
+    Steps("Horizontal Offset", { &viewmodelRight, "First Person Hands Right" }, 100, -25, 25, 1, " cm", "Moves the viewmodel left or right.");
+    Steps("Vertical Offset", { &viewmodelUp, "First Person Hands Up" }, 100, -25, 25, 1, " cm", "Moves the viewmodel down or up.");
+    Steps("Depth Offset", { &viewmodelForward, "First Person Hands Forward" }, 100, -25, 25, 1, " cm", "Moves the viewmodel closer or farther away.");
+    Steps("Weapon Sway", { &firstPersonSway, "First Person Sway" }, 100, 0, 400, 10, "%", "Intensity of weapon movement when turning.");
+    Steps("Vertical Tracking", { &firstPersonArmFollow, "First Person Arm Follow" }, 100, 0, 100, 5, "%", "How closely the viewmodel follows when looking up and down.");
+    Steps("Wrist Rotation Limit", { &firstPersonWristBend, "First Person Wrist Bend" }, 1, 0, 90, 5, "\x7F", "Maximum wrist rotation. Lower values point weapons forward.");
+    Steps("Dual-Wield Spacing", { &dualWieldSpacing, "First Person Dual Wield Spacing" }, 100, 30, 90, 2, " cm", "Distance between your hands when dual-wielding.");
+    Steps("Dual-Wield Angle", { &dualWieldAngle, "First Person Dual Wield Angle" }, 1, -30, 30, 1, "\x7F", "Angles both weapons inward or outward when dual-wielding.");
+    if (Button("Restore Defaults", "Restore", "Restores the default viewmodel settings.")) {
+        Set({ &viewmodelFOV, "First Person Viewmodel FOV" }, -1.0f); Set({ &viewmodelRight, "First Person Hands Right" }, 0); Set({ &viewmodelUp, "First Person Hands Up" }, 0); Set({ &viewmodelForward, "First Person Hands Forward" }, 0);
+        Set({ &firstPersonSway, "First Person Sway" }, 1.0f); Set({ &firstPersonArmFollow, "First Person Arm Follow" }, 0.8f); Set({ &firstPersonWristBend, "First Person Wrist Bend" }, 25.0f);
+        Set({ &dualWieldSpacing, "First Person Dual Wield Spacing" }, 0.58f); Set({ &dualWieldAngle, "First Person Dual Wield Angle" }, 8.0f);
+    }
+}
+void HudPage() {
+    Steps("HUD Scale", { &hudScale, "HUD Scale" }, 100, 50, 200, 5, "%", "Size of the HUD.");
+    Steps("Edge Margin", { &hudMargin, "HUD Edge Margin" }, 100, 0, 200, 5, "%", "Distance between the HUD and the edges of the screen.");
+    if (Button("HUD Layout", "Edit", "Move each HUD element anywhere on screen.")) g_layout = true;
+    if (Button("Restore Defaults", "Restore", "Restores the original HUD size and layout.")) {
+        Set({ &hudScale, "HUD Scale" }, 1.0f); Set({ &hudMargin, "HUD Edge Margin" }, 1.0f);
+        for (int i = 0; i < Hud::COUNT; ++i) { Set({ &hudX[i], kHudKeys[i].x }, 0); Set({ &hudY[i], kHudKeys[i].y }, 0); }
+    }
+}
+void ControlsPage() {
+    KeyRow("Toggle First Person", &firstPersonToggleKey, "First Person Key", "Switches between first-person and third-person view.");
+    KeyRow("Open Configurator", &menuKey, "Menu Key", "Opens this menu. On a controller, press both sticks.");
+    bool log = enableLog && firstPersonProbe;
+    if (Toggle("Debug Logging", &log, "Writes a log file for troubleshooting.")) { enableLog = firstPersonProbe = log; SettingChanged("Log"); SettingChanged("First Person Probe"); }
+}
+} // namespace
+
+extern "C" __declspec(dllexport) void LoaderMod_Init(void*) {
+    Resolve(); if (!g_ok) return;
+    const HANDLE t = CreateThread(nullptr, 0, [](LPVOID) -> DWORD { gameart::Ok(); return 0; }, nullptr, 0, nullptr);
+    if (t) { SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(t); }
+}
+extern "C" __declspec(dllexport) void LoaderMod_OnDrawUI(void) {
+    if (!g_ok) return;
+    gameart::Pump(pRegisterSprite);
+    if (!Begin()) return;
+    if (g_tab == 0) CameraPage(); else if (g_tab == 1) FirstPersonPage(); else if (g_tab == 2) ViewmodelPage(); else if (g_tab == 3) HudPage(); else ControlsPage();
+    End();
+}
+extern "C" __declspec(dllexport) void LoaderMod_Shutdown(void) { if (g_ok && g_blocked) { SetOpen(false); FinishClose(); } }

@@ -2016,6 +2016,9 @@ static float g_menuAhead = 0.0f;
 static float g_downAhead = 0.14f;       // extra step forward looking straight down, meters
 
 static float g_halfView = 0.77f;                // half the vertical field of view, radians
+static float g_handHalf = 0.0f;                 // the same for the hands and weapon; 0: the camera's
+static float g_seenHalf = 0.77f;                // half of what is on screen now, a bow's zoom included
+static float HandHalf() { return g_handHalf > 0.05f ? g_handHalf : g_halfView; }
 
 // Where the neck sits from the eyes. Looking down, a head tips forward over its
 // neck, so the neck ends up level with the eyes and behind them. It goes exactly
@@ -2027,7 +2030,7 @@ static float NeckUnderLook() { float d = DownPart(); return g_neckUnder + (0.06f
 static float NeckUnder() { return NeckUnderLook() + 0.25f * g_duck; }
 static float NeckBack() {
     float d = DownPart(), back = NECK_BACK + (g_downAhead + 0.06f) * d * d;
-    float past = Clamp(-g_viewPitch + g_halfView + VIEW_MARGIN - 1.5708f, 0.0f, 1.36f);
+    float past = Clamp(-g_viewPitch + (g_seenHalf > HandHalf() ? g_seenHalf : HandHalf()) + VIEW_MARGIN - 1.5708f, 0.0f, 1.36f);
     float need = NECK_RIM + NeckUnder() * tanf(past);
     if (past > 0.0f && need > back) back = need;
     return back + 0.9f * g_duck;
@@ -2152,17 +2155,55 @@ static void ModelMoved(unsigned char* model) {
     ((void (*)(void*))(g_base + RVA_MODEL_MOVED))(model);
 }
 
-static void TurnWithView(V3 eye, float yaw, float pitch, V3 right) {
-    if (g_drawnSerial != g_serial || !g_lateFix || g_rigWeight < 1.0f || g_drawnN == 0) return;
+// THE HANDS' OWN FIELD OF VIEW.
+//
+// A view angle for the hands and weapon alone is the drawn body stretched or
+// squeezed across the line of sight, about the eyes: something at the edge of a
+// 70 degree view then lands at the edge of the 88 degree one. Depth is left
+// alone, so nothing gets nearer to the eyes or pokes through them. The place
+// the hands rest at is kept, so the slider changes their size and perspective
+// and not where they are. Looking down at himself he is drawn as he is.
+static V3    g_gripSeen = { 0, -0.24f, 0.4f };  // where the hands rest, from the eyes, in the view
+static float g_bow = 0.0f;                      // 1 while a bow is drawn or aimed
+static float g_handScale = 1.0f;                // for the log
+static volatile LONG g_scaledFrames = 0;
+// How much wider everything is drawn, and the part of the hands' resting place
+// that is given back so they stay put. A bow's zoom is only the first: the bow
+// then keeps its place on the screen while the world comes closer.
+static float HandScale(float* give) {
+    float keep = Clamp((1.0f - Smooth01((DownPart() - 0.45f) / 0.45f)) * g_rigWeight * (1.0f - g_duck), 0.0f, 1.0f);
+    float normal = tanf(Clamp(g_halfView, 0.1f, 1.4f));
+    float zoom = 1.0f + (Clamp(tanf(Clamp(g_seenHalf, 0.1f, 1.4f)) / normal, 0.2f, 4.0f) - 1.0f) * keep;
+    float own = 1.0f + (Clamp(normal / tanf(Clamp(HandHalf(), 0.1f, 1.4f)), 0.2f, 4.0f) - 1.0f) * keep;
+    // Looking down, giving it back would lift his neck into the view.
+    float most = 1.4f - 1.15f * Smooth01(DownPart() / 0.35f), g = (own - 1.0f) * zoom;
+    *give = g > most ? most : g;
+    return zoom * own;
+}
+
+static void TurnWithView(V3 eye, float yaw, float pitch, V3 right, V3 ahead) {
+    if (g_drawnSerial != g_serial || g_drawnN == 0) return;
     if (GetCurrentThreadId() != g_poseThread) { InterlockedIncrement(&g_lateOther); return; }
-    float dy = WrapAngle(yaw - g_planYaw), dp = (pitch - g_planPitch) * 0.8f;
+    // The arrow points exactly where the view does, so with a bow all of the tilt is his.
+    float dy = WrapAngle(yaw - g_planYaw), dp = (pitch - g_planPitch) * (0.8f + 0.2f * g_bow);
     V3 step = eye - g_planEye;
-    if (fabsf(dy) > 0.6f || fabsf(dp) > 0.6f || Length(step) > 0.5f) { InterlockedIncrement(&g_lateSkipped); return; }
-    if (fabsf(dy) > g_lateYawMost) g_lateYawMost = fabsf(dy);
-    if (Length(step) > g_mismatchMost) g_mismatchMost = Length(step);
-    float s = -sinf(dp * 0.5f);
-    Q4 tilt = { right.x * s, right.y * s, right.z * s, cosf(dp * 0.5f) };
-    Piece p = { Multiply(tilt, YawQ(dy)), g_planEye, eye };
+    bool turn = g_lateFix && g_rigWeight >= 1.0f;
+    if (turn && (fabsf(dy) > 0.6f || fabsf(dp) > 0.6f || Length(step) > 0.5f)) { InterlockedIncrement(&g_lateSkipped); turn = false; }
+    float give = 0.0f, scale = HandScale(&give), more = scale - 1.0f;
+    g_handScale = scale;
+    bool stretch = fabsf(more) > 0.002f;
+    if (!turn && !stretch) return;
+    Piece p = { { 0, 0, 0, 1 }, eye, eye };
+    if (turn) {
+        if (fabsf(dy) > g_lateYawMost) g_lateYawMost = fabsf(dy);
+        if (Length(step) > g_mismatchMost) g_mismatchMost = Length(step);
+        float s = -sinf(dp * 0.5f);
+        Q4 tilt = { right.x * s, right.y * s, right.z * s, cosf(dp * 0.5f) };
+        p = { Multiply(tilt, YawQ(dy)), g_planEye, eye };
+    }
+    V3 above = Cross(ahead, right);
+    V3 keep = (right * g_gripSeen.x + above * g_gripSeen.y) * -give;
+    auto wide = [&](V3 v) { return v + (v - ahead * Dot(v, ahead)) * more; };
     for (int i = 0; i < g_drawnN; i++) {
         __try {
             float* m = (float*)(g_drawn[i] + 0x10);
@@ -2170,11 +2211,16 @@ static void TurnWithView(V3 eye, float yaw, float pitch, V3 right) {
             memcpy(was, m, sizeof(was));
             for (int k = 0; k < 3; k++) *(V3*)(m + k * 4) = Rotate(p.turn, *(V3*)(m + k * 4));
             *(V3*)(m + 12) = Apply(p, *(V3*)(m + 12));
+            if (stretch) {
+                for (int k = 0; k < 3; k++) *(V3*)(m + k * 4) = wide(*(V3*)(m + k * 4));
+                *(V3*)(m + 12) = eye + wide(*(V3*)(m + 12) - eye) + keep;
+            }
             NoteMoved(g_drawn[i], was);
             ModelMoved(g_drawn[i]);
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
-    InterlockedIncrement(&g_lateDone);
+    if (turn) InterlockedIncrement(&g_lateDone);
+    if (stretch) InterlockedIncrement(&g_scaledFrames);
 }
 
 // A record of every frame, written out by the configurator's own thread.
@@ -2185,7 +2231,36 @@ static volatile LONG g_rowAt = 0;
 static V3 g_planRoot = { 0, 0, 0 };
 static float g_neckSeen[3] = { 0, 0, 0 };
 
-static void PlaceEyes(unsigned char* op, float dt) {
+// AIMING A BOW, OR LOOKING THROUGH THE BINOCULARS.
+//
+// The game has a view of its own for that, a second operator beside the follow
+// camera, and the in-game camera moves from one to the other. Its position is
+// the game's: the arrow is aimed with it, so it is never written. His body is
+// hung from THAT view instead, by carrying how far it stands from ours.
+//
+//     operator    IngameCameraOperator, update = vtable slot 4
+//     +0x10       the matrix on screen, +0x90 its vertical field of view
+//     +0xD0 +0xD4 +0xD8   the view in use, "on the way to another", the other
+//     +0x500      the follow operator, inside it
+static const uintptr_t RVA_INGAME_SLOT4  = 0x10F4788;
+static const uintptr_t RVA_INGAME_UPDATE = 0x495B60;
+static const uintptr_t RVA_INGAME_VTABLE = 0x10F4768;
+static const int OFF_FOLLOW_IN_INGAME = 0x500, VIEW_AIM = 2;
+static FollowUpdateFn g_ingameUpdate = nullptr;
+static V3    g_aimOff = { 0, 0, 0 };            // the aiming view, from where his eyes would be
+static bool  g_aimView = false;                 // that view is on screen
+static bool  g_aimWaits = false;                // this frame's body waits for it
+static volatile LONG g_aimFrames = 0;
+
+static bool Aiming(const unsigned char* ingame) {
+    __try {
+        if (!g_ingameUpdate || *(const uintptr_t*)ingame != g_base + RVA_INGAME_VTABLE) return false;
+        return *(const int*)(ingame + 0xD0) == VIEW_AIM ||
+               (*(const int*)(ingame + 0xD4) != 0 && *(const int*)(ingame + 0xD8) == VIEW_AIM);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static void PlaceEyes(unsigned char* op, float dt, bool aim) {
     void* singleton = *(void**)(g_base + RVA_GAME_SINGLETON);
     void* player = singleton ? *(void**)((unsigned char*)singleton + OFF_PLAYER_IN_SINGLETON) : nullptr;
     if (!player) { g_rigHave = false; return; }
@@ -2207,16 +2282,28 @@ static void PlaceEyes(unsigned char* op, float dt) {
     bool posedFirst = g_stepped == g_serial && g_drawnSerial == g_serial;
     RigStep(root, bodyYaw);
     V3 eye = EyeAt(root, bodyYaw, yaw);
-    V3 was = { op ? ((float*)(op + 0x40))[0] : 0, ((float*)(op + 0x40))[1], ((float*)(op + 0x40))[2] };
-    *(V3*)(op + 0x40) = eye;
-    TurnWithView(eye, yaw, pitch, { right[0] / len, right[1], right[2] / len });
+    V3 was = *(V3*)(op + 0x40);
+    g_seenHalf = g_halfView;
+    if (aim) {
+        float fov = *(const float*)(op + 0x90);
+        if (fov > 0.05f && fov < 2.8f) g_seenHalf = fov * 0.5f;
+        V3 off = was - eye;
+        if (Length(off) < 3.0f) { g_aimOff = off; eye = was; }  // further off it is not on him at all
+        else g_aimOff = { 0, 0, 0 };
+        InterlockedIncrement(&g_aimFrames);
+    } else {
+        g_aimOff = { 0, 0, 0 };
+        *(V3*)(op + 0x40) = eye;
+    }
+    g_aimView = aim;
+    TurnWithView(eye, yaw, pitch, { right[0] / len, right[1], right[2] / len }, *(const V3*)(op + 0x30));
 
     if (Log) {
         FrameRow& r = g_rows[(unsigned)g_rowAt % ROWS];
         float v[26] = { dt, root.x, root.y, root.z, bodyYaw, yaw, pitch, eye.x, eye.y, eye.z,
                         g_rawHead[0], g_rawHead[1], g_rawHead[2], g_eyeH, g_rigOff.x, g_rigOff.z,
                         root.x - g_planRoot.x, root.z - g_planRoot.z, g_planYaw, g_shownYaw,
-                        (float)((g_actionFree ? 1 : 0) | (g_dodgeLatch ? 2 : 0) | (g_inMenu ? 4 : 0) | (posedFirst ? 8 : 0) | (g_sprintOn ? 16 : 0)),
+                        (float)((g_actionFree ? 1 : 0) | (g_dodgeLatch ? 2 : 0) | (g_inMenu ? 4 : 0) | (posedFirst ? 8 : 0) | (g_sprintOn ? 16 : 0) | (aim ? 32 : 0)),
                         (float)g_drawnN, was.x, was.z, g_neckSeen[1], g_neckSeen[2] };
         memcpy(r.v, v, sizeof(v));
         InterlockedIncrement(&g_rowAt);
@@ -2243,15 +2330,39 @@ static void PlaceEyes(unsigned char* op, float dt) {
 }
 
 static void HangWithoutHands();
-static void FollowUpdate(unsigned char* op, float dt) {
-    g_followUpdate(op, dt);
-    if (!g_pivotFromBody || !g_headHaveF) { g_rigHave = g_lastEyeHave = g_viewHave = false; return; }
+static void FinishFrame(unsigned char* op, float dt, bool aim) {
     AcquireSRWLockExclusive(&g_rigLock);
     __try { HangWithoutHands(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
-    __try { PlaceEyes(op, dt); }
+    __try { PlaceEyes(op, dt, aim); }
     __except (EXCEPTION_EXECUTE_HANDLER) { g_rigHave = false; }
     InterlockedIncrement(&g_serial);
     ReleaseSRWLockExclusive(&g_rigLock);
+}
+
+static void FollowUpdate(unsigned char* op, float dt) {
+    g_followUpdate(op, dt);
+    if (!g_pivotFromBody || !g_headHaveF) { g_rigHave = g_lastEyeHave = g_viewHave = g_aimView = false; return; }
+    if (Aiming(op - OFF_FOLLOW_IN_INGAME)) {
+        // The view he aims through is finished after this. The follow camera
+        // still goes to his eyes: the way in and out is a blend with it.
+        __try {
+            float a = atan2f(-((const float*)(op + 0x10))[2], ((const float*)(op + 0x10))[0]);
+            V3 root = { g_lastEyePos[0], g_lastEyePos[1], g_lastEyePos[2] };
+            if (g_rigHave && g_lastEyeHave) *(V3*)(op + 0x40) = EyeAt(root, g_bodyYawNow, a);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        g_aimWaits = true;
+        return;
+    }
+    FinishFrame(op, dt, false);
+}
+
+static void IngameUpdate(unsigned char* op, float dt) {
+    g_aimWaits = false;
+    LONG serial = g_serial;
+    g_ingameUpdate(op, dt);
+    if (!g_pivotFromBody || !g_headHaveF) { g_aimWaits = false; return; }
+    if (g_serial == serial && (g_aimWaits || Aiming(op))) FinishFrame(op, dt, true);
+    g_aimWaits = false;
 }
 
 // THE ARMS AND WEAPON, HELD UP IN VIEW.
@@ -2355,19 +2466,88 @@ static bool FindArmsWith(const unsigned char* skeleton, int count, int leastArm,
 struct Grip { V3 at; Q4 turn; };                                // a hand, measured from the eyes
 static Grip g_rest[2];
 
+// WHAT HE HOLDS. [player+0x38] keeps his six weapon slots, item ids from +0x4C;
+// [player+0xB8]+0x2E8 is the slot in use. The ids are the game's own item ids.
+enum Holding { HOLD_OTHER = 0, HOLD_BOW = 1, HOLD_CATALYST = 2 };
+static int g_holding = HOLD_OTHER, g_slotUsed = -1, g_idUsed = 0;
+static bool g_ownsBow = false;                  // a bow in any of the six
+static bool  g_twoWeapons = false;               // a weapon in each hand, no shield
+static float g_dual = 0.0f;                      // eased, 1 while it is
+static float g_dualSide = 0.29f, g_dualAngle = 0.14f;    // the menu's: from the middle, meters; outward, radians
+static const float DUAL_RIGHT = 0.16f;
+static bool IsShield(int id) { return id >= 11000000 && id < 12000000; }
+static bool IsWeapon(int id) { return id > 0 && id != 3400000 && !IsShield(id); }     // 3400000: bare fists
+static int KindOf(int id) {
+    if ((id >= 4200000 && id < 4300000) || (id >= 4400000 && id < 4500000)) return HOLD_BOW;
+    if ((id >= 3800000 && id < 4150000) || (id >= 4150000 && id < 4160000) ||
+        (id >= 5400000 && id < 5420000) || (id >= 5540000 && id < 5550000)) return HOLD_CATALYST;
+    return HOLD_OTHER;
+}
+static void ReadHolding() {
+    int slot = -1, id = 0; bool bow = false, dual = false;
+    __try {
+        unsigned char* player = (unsigned char*)PlayerObject();
+        unsigned char* kit = player ? *(unsigned char**)(player + 0x38) : nullptr;
+        unsigned char* chr = player ? *(unsigned char**)(player + 0xB8) : nullptr;
+        if (kit && chr) {
+            const int* ids = (const int*)(kit + 0x4C);
+            int weapons = 0, shields = 0;
+            for (int i = 0; i < 6; i++) { bow |= KindOf(ids[i]) == HOLD_BOW; weapons += IsWeapon(ids[i]); shields += IsShield(ids[i]); }
+            // Which slots are drawn is not known for both hands. Without a shield
+            // it does not matter; with one, the first of each hand decides.
+            dual = shields ? IsWeapon(ids[0]) && IsWeapon(ids[1]) : weapons > 1;
+            slot = chr[0x2E8] < 6 ? chr[0x2E8] : kit[0x48] < 6 ? kit[0x48] : -1;
+            if (slot >= 0) id = ids[slot];
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { slot = -1; id = 0; bow = false; dual = false; }
+    if (id != g_idUsed && Log) Log("holds: slot %d item %d (%s)", slot, id,
+        KindOf(id) == HOLD_BOW ? "a bow" : KindOf(id) == HOLD_CATALYST ? "casts spells" : "a weapon");
+    if (dual != g_twoWeapons && Log) Log("holds: %s", dual ? "a weapon in each hand" : "one weapon");
+    g_twoWeapons = dual;
+    g_slotUsed = slot; g_idUsed = id; g_ownsBow = bow; g_holding = KindOf(id);
+}
+
+static V3    g_handOffset = { 0, 0, 0 };        // the position sliders: right, up, ahead, meters
+// One weapon in each hand: the game's stance has one hand low by the hip and
+// the other half raised. Between actions both come most of the way to an even
+// place in the view.
+static const float EVEN_SIDE = 0.23f, EVEN_PART = 0.6f, EVEN_MOST = 0.22f;
+static V3    g_even[2] = { { 0, 0, 0 }, { 0, 0, 0 } };
+static float g_side[2] = { 1.0f, -1.0f };       // which side of him each arm is on
+// A cast lifts the hand over his head, for a camera behind him.
+static const float CAST_BELOW = 0.10f, CAST_MOST = 0.5f;
+static float g_castDown[2] = { 0, 0 }, g_castAhead[2] = { 0, 0 };
+static volatile LONG g_bowFrames = 0, g_castFrames = 0, g_evenFrames = 0, g_dualFrames = 0;
+static float g_arrowOff = 0.0f;                 // for the log: the arrow against the view, radians
+
+// A drawn bow is one thing in two hands. The line from the string hand to the
+// bow hand is the arrow: it is laid along the view, a little under it and to
+// its own side, and nothing about the grip or the draw changes.
+static void PlaceBow(const Grip* now, Grip* out) {
+    int rear = now[0].at.z < now[1].at.z ? 0 : 1, front = 1 - rear;
+    Q4 look = Multiply(YawQ(-g_shownYaw), { -sinf(g_viewPitch * 0.5f), 0, 0, cosf(g_viewPitch * 0.5f) });
+    V3 arrow = now[front].at - now[rear].at;
+    Q4 turn = Between(arrow, Rotate(look, { 0, 0, 1 }));
+    out[rear].at  = Rotate(look, V3{ g_side[rear] * 0.10f, -0.16f, 0.12f } + g_handOffset);
+    out[front].at = out[rear].at + Rotate(turn, arrow);
+    for (int a = 0; a < 2; a++) out[a].turn = Multiply(turn, now[a].turn);
+}
+
 // Where both hands go: toward the standing grip, up and forward, around the
 // eyes by the view's pitch, then closer to the eyes by `near`. k is how much of
 // all of it to use; none of it is the animation as it was.
 static void PlaceHands(const Grip* now, float k, float nearer, Grip* out) {
     float half = g_viewPitch * g_armPitch * k * 0.5f;
     Q4 turn = { -sinf(half), 0, 0, cosf(half) };
-    V3 step = { 0, (g_armUp + g_holdUp) * k, (g_armAhead + g_holdAhead) * k };
+    V3 step = (g_handOffset + V3{ 0, g_armUp + g_holdUp, g_armAhead + g_holdAhead }) * k;
     for (int a = 0; a < 2; a++) {
         float c = g_carry * k;
-        out[a].at   = Rotate(turn, now[a].at * (1.0f - c) + g_rest[a].at * c + step);
+        out[a].at   = Rotate(turn, now[a].at * (1.0f - c) + g_rest[a].at * c + step + (g_even[a] + V3{ 0, -g_castDown[a], g_castAhead[a] }) * k);
         out[a].turn = Multiply(turn, Toward(now[a].turn, g_rest[a].turn, c < 0.8f ? c * 1.2f : 0.96f));
     }
-    float in = g_inward * k * 0.5f;
+    // One weapon is turned inward to stay in view. With one in each hand that would
+    // cross them, so each is turned to its own side instead (after the wrists).
+    float in = g_inward * (1.0f - g_dual) * k * 0.5f;
     Q4 inward = { 0, -sinf(in), 0, cosf(in) };
     Q4 sway = Multiply(YawQ(g_swayYaw * k), { -sinf(g_swayPitch * k * 0.5f), 0, 0, cosf(g_swayPitch * k * 0.5f) });
     V3 grip = (out[0].at + out[1].at) * 0.5f;
@@ -2376,6 +2556,14 @@ static void PlaceHands(const Grip* now, float k, float nearer, Grip* out) {
         out[a].turn = Multiply(inward, out[a].turn);
         out[a].at   = Rotate(sway, out[a].at);
         out[a].turn = Multiply(sway, out[a].turn);
+    }
+    if (g_bow > 0.001f) {
+        Grip bow[2];
+        PlaceBow(now, bow);
+        for (int a = 0; a < 2; a++) {
+            out[a].at   = out[a].at + (bow[a].at - out[a].at) * (g_bow * k);
+            out[a].turn = Toward(out[a].turn, bow[a].turn, g_bow * k);
+        }
     }
     V3 pull = (out[0].at + out[1].at) * (-0.5f * nearer * k);
     out[0].at = out[0].at + pull;
@@ -2393,7 +2581,19 @@ static void EaseArms(const Grip* now, float dt) {
     g_swayYaw   += (Clamp(-g_yawRate * 0.020f, -0.055f, 0.055f) * g_swayScale - g_swayYaw) * sf;
     g_swayPitch += (Clamp(-g_pitchRate * 0.016f, -0.045f, 0.045f) * g_swayScale - g_swayPitch) * sf;
 
-    bool still = g_actionFree && !g_dodgeLatch && g_camSpeed < 0.05f;
+    ReadHolding();
+    // A bow is drawn when both hands are on it, apart, one ahead of the other.
+    static float bowV = 0.0f;
+    V3 line = now[1].at - now[0].at;
+    float apart = Length(line), least = g_bow > 0.3f ? 0.22f : 0.30f;
+    bool isBow = g_holding == HOLD_BOW || (g_aimView && g_ownsBow);
+    bool bow = isBow && !g_dodgeLatch && g_armUp > 0.0f && (g_aimView || !g_actionFree) &&
+               apart > least && fabsf(line.z) > apart * (g_bow > 0.3f ? 0.45f : 0.6f);
+    Spring(g_bow, bowV, bow ? 1.0f : 0.0f, 14.0f, dt);
+    g_bow = Clamp(g_bow, 0.0f, 1.0f);
+    if (bow) InterlockedIncrement(&g_bowFrames);
+
+    bool still = g_actionFree && !g_dodgeLatch && g_camSpeed < 0.05f && !bow && !g_aimView;
     bool guard = now[0].at.y > -GUARD_BELOW || now[1].at.y > -GUARD_BELOW;
     g_standFor = still && !guard ? g_standFor + dt : 0.0f;
     if (g_standFor > 0.5f) {
@@ -2406,13 +2606,13 @@ static void EaseArms(const Grip* now, float dt) {
     }
     // One hand on the weapon or two: a grip learned with the other is no use.
     bool same = (Length(now[0].at - now[1].at) < ONE_GRIP) == (Length(g_rest[0].at - g_rest[1].at) < ONE_GRIP);
-    bool carry = g_restHave && same && !guard && g_actionFree && !g_dodgeLatch && g_armUp > 0.0f;
+    bool carry = g_restHave && same && !guard && g_actionFree && !g_dodgeLatch && g_armUp > 0.0f && !bow;
     // A roll takes the arms out of the view as they are; an attack lets go of the
     // steady grip quickly, but not all in one frame.
     static float carryV = 0.0f, inwardV = 0.0f;
     if (!g_dodgeLatch) { Spring(g_carry, carryV, carry ? CARRY : 0.0f, carry ? 12.0f : 26.0f, dt); g_carry = Clamp(g_carry, 0.0f, CARRY); }
     if (carry) InterlockedIncrement(&g_carryFrames);
-    bool settle = g_actionFree && !guard && !g_dodgeLatch && g_armUp > 0.0f;
+    bool settle = g_actionFree && !guard && !g_dodgeLatch && g_armUp > 0.0f && !bow;
     if (!g_dodgeLatch) Spring(g_inward, inwardV, settle ? INWARD : 0.0f, settle ? 9.0f : 24.0f, dt);
 
     V3 mid = (now[0].at + now[1].at) * (0.5f * (1.0f - g_carry)) + (g_rest[0].at + g_rest[1].at) * (0.5f * g_carry);
@@ -2425,6 +2625,44 @@ static void EaseArms(const Grip* now, float dt) {
     float f = 1.0f - expf(-dt * HOLD_RATE);
     g_holdUp += (up - g_holdUp) * f;
     g_holdAhead += (ahead - g_holdAhead) * f;
+
+    // One weapon in each hand, at rest: both to an even place.
+    bool even = carry && settle && g_twoHands < 0.5f;
+    if (even) InterlockedIncrement(&g_evenFrames);
+    float ef = 1.0f - expf(-dt * (even ? 5.0f : 16.0f));
+    bool dual = even && g_twoWeapons;
+    g_dual += ((dual ? 1.0f : 0.0f) - g_dual) * (1.0f - expf(-dt * (dual ? 6.0f : 14.0f)));
+    if (dual) InterlockedIncrement(&g_dualFrames);
+    for (int a = 0; a < 2; a++) {
+        V3 want = { 0, 0, 0 };
+        if (even) {
+            V3 at = g_rest[a].at + V3{ 0, g_armUp + up, g_armAhead + ahead };
+            want = (V3{ g_side[a] * EVEN_SIDE, -HOLD_BELOW, HOLD_AHEAD } - at) * EVEN_PART;
+            if (dual) want = V3{ g_side[a] * g_dualSide, -HOLD_BELOW, HOLD_AHEAD } - at;     // all the way, to where the menu says
+            float len = Length(want);
+            if (len > EVEN_MOST) want = want * (EVEN_MOST / len);
+        }
+        g_even[a] = g_even[a] + (want - g_even[a]) * ef;
+    }
+
+    // A spell: a hand over his eyes comes down under them, and out in front.
+    // Two hands on one staff come down as one.
+    bool casting = g_holding == HOLD_CATALYST && !g_actionFree && !g_dodgeLatch && g_armUp > 0.0f;
+    float down[2] = { 0, 0 }, out[2] = { 0, 0 };
+    if (casting) {
+        InterlockedIncrement(&g_castFrames);
+        for (int a = 0; a < 2; a++) {
+            down[a] = Clamp(now[a].at.y + g_armUp + g_holdUp + CAST_BELOW, 0.0f, CAST_MOST);
+            out[a]  = down[a] > 0.0f ? Clamp(HOLD_AHEAD - (now[a].at.z + g_armAhead + g_holdAhead), 0.0f, HOLD_MOST) : 0.0f;
+        }
+    }
+    for (int a = 0; a < 2; a++) {
+        int b = 1 - a;
+        float d = down[a] + (down[b] > down[a] ? down[b] - down[a] : 0.0f) * g_twoHands;
+        float o = out[a] + (out[b] > out[a] ? out[b] - out[a] : 0.0f) * g_twoHands;
+        g_castDown[a]  += (d - g_castDown[a]) * (1.0f - expf(-dt * (d > g_castDown[a] ? 16.0f : 5.0f)));
+        g_castAhead[a] += (o - g_castAhead[a]) * (1.0f - expf(-dt * (o > g_castAhead[a] ? 12.0f : 5.0f)));
+    }
 }
 
 // What was done to each hand this frame, in his own space, for what it holds.
@@ -2513,6 +2751,7 @@ static bool SolveArms(float* bone, int count, V3 neck) {
     V3 eye0 = neck + V3{ 0, g_neckUnder, NECK_BACK };
     Grip now[2], to[2];
     for (int a = 0; a < 2; a++) now[a] = { at(g_arms[a].hand) - eye0, *(Q4*)(bone + g_arms[a].hand * 12 + 4) };
+    for (int a = 0; a < 2; a++) g_side[a] = at(g_arms[a].upper).x < neck.x ? -1.0f : 1.0f;
     if (g_armDt > 0.0f) { EaseArms(now, g_armDt); g_armDt = 0.0f; }    // on the first piece of armor
     if (g_armWeight < 0.005f) return false;
     V3 eye = eye0 + (neck + Rotate(YawQ(-g_shownYaw), { 0, NeckUnder(), NeckBack() }) - eye0) * g_armWeight;
@@ -2544,6 +2783,8 @@ static bool SolveArms(float* bone, int count, V3 neck) {
         }
         if (enough) nearer = good; else { k = good; nearer = MOST; }
     }
+    // A bow is not shrunk toward the eyes: it is moved whole, further down.
+    k += (1.0f - k) * g_bow; nearer *= 1.0f - g_bow;
     // The answer can switch from one frame to the next when he tumbles; the hands
     // glide to it, and are kept within reach of the shoulders on the way.
     static LONG easedAt = 0;
@@ -2555,7 +2796,9 @@ static bool SolveArms(float* bone, int count, V3 neck) {
         g_reachNear += (nearer - g_reachNear) * f;
     }
     PlaceHands(now, g_reachK * g_armWeight, g_reachNear, to);
-    for (int pass = 0; pass < 3; pass++) {
+    const int passes = g_bow > 0.01f ? 20 : 3;                  // a bow is kept whole
+    const float joined = 0.5f * g_twoHands + (1.0f - 0.5f * g_twoHands) * g_bow;
+    for (int pass = 0; pass < passes; pass++) {
         V3 pull[2] = { { 0, 0, 0 }, { 0, 0, 0 } };
         for (int a = 0; a < 2; a++) {
             V3 r = eye + to[a].at - at(g_arms[a].upper);
@@ -2563,7 +2806,7 @@ static bool SolveArms(float* bone, int count, V3 neck) {
             if (d > most) pull[a] = r * (most / d - 1.0f);
             else if (d < least && d > 1e-4f) pull[a] = r * (least / d - 1.0f);
         }
-        for (int a = 0; a < 2; a++) to[a].at = to[a].at + pull[a] + pull[1 - a] * (g_twoHands * (pass < 2 ? 0.5f : 0.0f));
+        for (int a = 0; a < 2; a++) to[a].at = to[a].at + pull[a] + pull[1 - a] * (pass < passes - 1 ? joined : 0.0f);
     }
     static bool told = false;
     if (!told && g_standFor > 1.5f && Log) {
@@ -2614,6 +2857,7 @@ static bool SolveArms(float* bone, int count, V3 neck) {
         if (a == 1) { g_wristWas = angle; g_wristNow = angle - use; }
         float half = use * 0.5f, m = s > 1e-5f ? sinf(half) / s : 0.0f;
         fix[a] = { e.x * m, e.y * m, e.z * m, cosf(half) };
+        if (g_bow > 0.001f) fix[a] = Toward(fix[a], { 0, 0, 0, 1 }, g_bow);     // the hands stay on the string and the bow
     }
     if (g_twoHands > 0.01f) {
         Q4 both = Toward(fix[0], fix[1], 0.5f);
@@ -2629,6 +2873,24 @@ static bool SolveArms(float* bone, int count, V3 neck) {
         }
     }
     for (int a = 0; a < 2; a++) to[a].turn = Multiply(fix[a], to[a].turn);
+    // A weapon in each hand: outward, on top of what the wrists allow. The stance
+    // holds the right one further across, so it is turned more.
+    if (g_dual > 0.001f) for (int a = 0; a < 2; a++) {
+        float h = g_side[a] * (g_dualAngle + (g_side[a] > 0.0f ? DUAL_RIGHT : 0.0f)) * g_dual * g_armWeight * 0.5f, s = sinf(h), c = cosf(h);
+        to[a].turn = Multiply({ 0, s, 0, c }, Multiply({ 0, 0, -s, c }, to[a].turn));
+    }
+
+    // Where the hands rest in the view, for their own field of view.
+    {
+        Q4 look = Multiply(YawQ(-g_shownYaw), { -sinf(g_viewPitch * 0.5f), 0, 0, cosf(g_viewPitch * 0.5f) });
+        V3 seen = Rotate({ -look.x, -look.y, -look.z, look.w }, (to[0].at + to[1].at) * 0.5f);
+        if (g_actionFree || g_bow > 0.5f) g_gripSeen = g_gripSeen + (seen - g_gripSeen) * (1.0f - expf(-g_frameDt * 4.0f));
+        if (g_bow > 0.99f) {
+            int rear = now[0].at.z < now[1].at.z ? 0 : 1;
+            V3 d = Rotate({ -look.x, -look.y, -look.z, look.w }, to[1 - rear].at - to[rear].at);
+            g_arrowOff = atan2f(sqrtf(d.x * d.x + d.y * d.y), d.z);
+        }
+    }
 
     Piece* piece = g_piece;
     for (int a = 0; a < 2; a++) {
@@ -2724,7 +2986,7 @@ static bool RigLive() {
 static void Hang(V3 neck) {
     V3 root = g_bodyAxis[3];
     float bodyYaw = atan2f(g_bodyAxis[2].x, g_bodyAxis[2].z);
-    V3 eye = EyeAt(root, bodyYaw, g_viewYaw);
+    V3 eye = EyeAt(root, bodyYaw, g_viewYaw) + g_aimOff;
     g_planRoot = root; g_planEye = eye; g_planYaw = g_viewYaw; g_planPitch = g_viewPitch;
     float heading = g_viewYaw + g_shownYaw;
     V3 goal = eye + Rotate(YawQ(g_viewYaw), { 0, -NeckUnder(), -NeckBack() }) - root;    // behind the VIEW, whichever way he faces
@@ -2853,6 +3115,7 @@ static unsigned char  g_wallSaved[16];
 
 static void InstallCamera() {
     SwapSlot(RVA_FOLLOW_SLOT4, RVA_FOLLOW_UPDATE, (void*)&FollowUpdate, (void**)&g_followUpdate, "camera: eyes");
+    SwapSlot(RVA_INGAME_SLOT4, RVA_INGAME_UPDATE, (void*)&IngameUpdate, (void**)&g_ingameUpdate, "camera: aiming view");
     SwapSlot(RVA_DRAWN_POSE_SLOT4, RVA_DRAWN_POSE_UPDATE, (void*)&PoseUpdate, (void**)&g_poseUpdate, "arms: drawn pose");
     SwapSlot(RVA_HELD_SLOT4, RVA_HELD_UPDATE, (void*)&HeldUpdate, (void**)&g_heldUpdate, "arms: held weapon");
 
@@ -2884,6 +3147,7 @@ static void RemoveCamera() {
     if (g_wallAt) { WriteCodeBytes(g_wallAt, g_wallSaved, sizeof(g_wallSaved)); g_wallAt = nullptr; }
     RestoreSlot(RVA_HELD_SLOT4, (void*)&HeldUpdate, (void*)g_heldUpdate);
     RestoreSlot(RVA_DRAWN_POSE_SLOT4, (void*)&PoseUpdate, (void*)g_poseUpdate);
+    RestoreSlot(RVA_INGAME_SLOT4, (void*)&IngameUpdate, (void*)g_ingameUpdate);
     RestoreSlot(RVA_FOLLOW_SLOT4, (void*)&FollowUpdate, (void*)g_followUpdate);
 }
 
@@ -3988,6 +4252,16 @@ void SetFieldOfView(float vertical) {
     if (vertical > 0.1f && vertical < 3.1f) g_halfView = vertical * 0.5f;
 }
 
+void SetDualWield(float apart, float degrees) {
+    g_dualSide = Clamp(apart, 0.2f, 1.0f) * 0.5f;
+    g_dualAngle = Clamp(degrees, -45.0f, 45.0f) * 0.01745329252f;
+}
+
+void SetViewmodel(float vertical, float right, float up, float ahead) {
+    g_handHalf = vertical > 0.2f && vertical < 2.6f ? vertical * 0.5f : 0.0f;
+    g_handOffset = { Clamp(right, -0.4f, 0.4f), Clamp(up, -0.4f, 0.4f), Clamp(ahead, -0.4f, 0.4f) };
+}
+
 void SetHeadCamera(bool on, float bias) {
     g_headCamera = on;
     g_headBias = bias;
@@ -4230,6 +4504,11 @@ static void ReportMotion() {
         InterlockedExchange(&g_piecesMoved, 0), InterlockedExchange(&g_noHands, 0), g_eyeH, g_standH, g_neckUnder, g_drawnN);
     g_lateYawMost = g_mismatchMost = 0.0f;
     WriteFrames();
+    Log("hands: own view %ld frames x%.2f | even %ld | bow %ld (%.2f, arrow off %.1f deg) | casts %ld down %.2f | aiming view %ld, %.2f m off, half %.0f deg | slot %d item %d",
+        InterlockedExchange(&g_scaledFrames, 0), g_handScale, InterlockedExchange(&g_evenFrames, 0),
+        InterlockedExchange(&g_bowFrames, 0), g_bow, g_arrowOff * 57.3f, InterlockedExchange(&g_castFrames, 0), g_castDown[0] > g_castDown[1] ? g_castDown[0] : g_castDown[1],
+        InterlockedExchange(&g_aimFrames, 0), Length(g_aimOff), g_seenHalf * 57.3f, g_slotUsed, g_idUsed);
+    Log("dual: %ld frames, %.2f | %.2f m apart, %.0f deg out", InterlockedExchange(&g_dualFrames, 0), g_dual, g_dualSide * 2.0f, g_dualAngle * 57.3f);
     Log("wrists: extra bend %.0f deg, now %.0f | two hands %.2f | menu %d", g_wristWas * 57.3f, g_wristNow * 57.3f, g_twoHands, (int)g_inMenu);
 }
 

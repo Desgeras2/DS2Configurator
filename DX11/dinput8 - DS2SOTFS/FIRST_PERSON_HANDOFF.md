@@ -1,5 +1,31 @@
 # DS2 SOTFS first person - handoff (2026-09-25)
 
+## Update, December 27, 2026 (read this first; what follows below it is older)
+Branch `first-person`. Installed build 9F51972A (menu in the game's own art, dual wield stance, HUD page). The build
+before the restyle, F5180B5F, was played; everything since is tested outside the game only.
+
+- **Menu** (`menu.cpp`, art and letters in `gameart.h`, readers in `files\`): opens with `` ` `` or both sticks
+  pressed in. Drawn through D3-Loader v2 (`LoaderMod_*` exports), so it needs `Game\d3d11.dll`; without it the
+  text file still works. All art is read from the installed game at start; none is in this repository.
+  FeFont_Small's letter sheets are DXT3, FeFont_Big's DXT5.
+- **Settings** (`settings.h`, saver in `dllmain.cpp`): the menu sets the variable and calls `SettingChanged(key)`;
+  only that key's line is rewritten, 0.4 s after the last change. A new key goes in `LoadConfig` and in `SAVED`.
+- **Hands** (`firstperson.cpp`): own field of view and position (`SetViewmodel`), resting hands evened out, a bow
+  moved whole so the arrow points where he looks, spells lowered per hand, and the aiming view (InGame camera
+  operator, vtable slot 0x10F4788 -> 0x495B60) put at his eyes.
+- **Two weapons** (`SetDualWield`): with a weapon in each hand the hands move apart and each blade turns outward,
+  after the wrist limit (before it, the limit undid the turn). A shield in either hand: nothing changes.
+- **HUD** (`hud.cpp`, offsets explained at its top): two hooks, 0x505C50 (an element opens its scene) and 0xB508E0
+  (a control updates). Each element is placed by its root's matrix at root+0x50, multiplied onto what the game had
+  there. Both hooks compare the game's bytes first; on another version the HUD is left alone. Moved: health and
+  stamina, status effects, equipment, souls, boss health, status buildup. Not moved: co-op and enemy health,
+  lock-on, reticle, messages. Log: `hud:` lines.
+- **Not known until it is played (HUD, two weapons):** that each class is the element it is named after (names come
+  from the executable), that the boxes in HUD Layout sit on the real elements, how dual wield looks.
+- **Not known until it is played:** whether the game hides his body in the aiming view, whether the action gate
+  closes while a bow is drawn, which slot byte is in use for a left-hand cast, where a spell's glow attaches.
+  The `hands:` and `holds:` log lines answer these (menu, Keys page, "Write a log").
+
 Source: `dinput8\firstperson.cpp` (all first person code), `dinput8\dllmain.cpp` (config, V toggle,
 50 ms camera thread). Not in git. Last good copy: scratchpad `firstperson.good.cpp`, and a
 `firstperson.preNN.cpp` backup before every scripted edit (pre39 = before the last build).

@@ -29,6 +29,25 @@ First Person Smoothing = 1.0
 First Person Hand Drop = 0.24
 First Person Wrist Bend = 25
 
+# The hands and weapon alone: field of view in radians (-1 = the First Person FOV), and where they are held, in meters.
+First Person Viewmodel FOV = -1
+First Person Hands Right = 0
+First Person Hands Up = 0
+First Person Hands Forward = 0
+
+# A weapon in each hand: distance between the hands (meters), and how far each weapon points outward (degrees).
+First Person Dual Wield Spacing = 0.58
+First Person Dual Wield Angle = 8
+
+# The HUD: size, and distance to the edges of the screen (1 = the game's own, 0 = at the edge).
+# Each element can also be moved on its own: menu, HUD page, HUD Layout.
+HUD Scale = 1
+HUD Edge Margin = 1
+
+# The menu that changes all of this in the game, and the key for first person.
+Menu Key = `
+First Person Key = V
+
 # Writes DS2Configurator.log next to this file. Set both to False when done testing.
 Log = True
 First Person Probe = True
