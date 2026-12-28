@@ -304,7 +304,7 @@ bool Begin() {
     Put(gameart::kSideRule, -13.5f, 0); Put(gameart::kSideRule, 770.3f, 0); Put(gameart::kFootRule, -2.5f, 432.9f); Put(gameart::kFootRule, 330.8f, 432.9f);
     Put(gameart::kTitleIcon, -0.6f, -31.6f);
     char title[48]; if (g_ask) strcpy(title, "Keyboard & Mouse Setup"); else snprintf(title, sizeof title, "Configurator: %s", kTabs[g_tab]); Say(g_title, X(31), Y(-20) - pTextHeightFont(g_title) * 0.5f, kText, title);
-    if (g_ask) { g_cy = 36; return true; }
+    if (g_ask) { g_cy = 18; return true; }
     // the pages, in the settings screen's own strip
     for (int t = 0; t < TABS; ++t) {
         const float a = TAB_X + t * TAB_W;
@@ -580,8 +580,9 @@ void HotkeysPage() {
         for (int i = 0; i < Controls::HOTKEYS; ++i) { hotkey[i] = '1' + i; hotkeyItem[i] = 0; SettingChanged(kKeys[3 + i].name); SettingChanged(kHotItem[i]); }
 }
 void AskPage() {
+    Info("Right Weapon Attack", "Left Click"); Info("Left Weapon Attack", "Right Click"); Info("Heavy Attack", "Ctrl + Left or Right Click");
     Info("Two-Hand Weapon", "Left Alt"); Info("Interact", "E"); Info("Use Item", "C"); Info("Jump", "Space"); Info("Roll / Sprint", "Left Shift"); Info("Kick", "F");
-    Info("Switch Right Weapon", "Ctrl + Mouse Wheel Up"); Info("Switch Left Weapon", "Ctrl + Mouse Wheel Down"); Info("Equipment", "Tab"); Info("Back", "Q or Esc");
+    Info("Switch Right / Left Weapon", "Ctrl + Mouse Wheel Up / Down"); Info("Equipment", "Tab"); Info("Back", "Q or Esc");
     g_cy += 8; bool done = false;
     if (Button("Use These Controls?", "Yes", "Sets the game's own key bindings. You can change them in the game's options.")) { Controls::UseRecommended(); done = true; }
     if (!done && Button("Keep Your Current Controls?", "Keep", "Changes nothing. You can switch later on the System page.")) { if (keyboardPreset == 0) { keyboardPreset = 2; SettingChanged("Keyboard Preset"); } done = true; }
@@ -593,7 +594,7 @@ void SystemPage() {
     KeyRow("Open Configurator", &menuKey, "Menu Key", "Opens this menu. On a controller, press both sticks.");
     if (Button("Recommended Controls", "View", "Modern keyboard and mouse controls for the game.")) { g_ask = g_askHere = true; g_focus = 0; }
     if (Toggle("Borderless Window", &borderlessWindow, "Fills the screen without exclusive fullscreen. Restart the game after turning it on.")) SettingChanged("Borderless");
-    if (Toggle("Double Click Fix", &doubleClickFix, "Registers every click when you attack quickly.")) SettingChanged("Double Click Fix");
+    if (Toggle("Double Click Fix", &doubleClickFix, "Registers every click when you attack quickly. Keep it on with the recommended controls.")) SettingChanged("Double Click Fix");
     bool log = enableLog && firstPersonProbe;
     if (Toggle("Debug Logging", &log, "Writes a log file for troubleshooting.")) { enableLog = firstPersonProbe = log; SettingChanged("Log"); SettingChanged("First Person Probe"); }
 }

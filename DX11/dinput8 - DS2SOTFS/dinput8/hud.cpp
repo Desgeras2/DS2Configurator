@@ -72,8 +72,14 @@ CreateFn g_create = nullptr; UpdateFn g_update = nullptr;
 
 float Sane(float v, float lo, float hi, float otherwise) { return v >= lo && v <= hi ? v : otherwise; }     // not a number: otherwise
 
+// FeSceneTestCharaMaking. The game makes it as the character creator opens and destroys
+// it as it closes, and in between the camera and the player are as in play.
+const U64 CREATOR_TABLE = 0x10BB2F0;
+BYTE* volatile g_creator = nullptr;
+
 void Remember(BYTE* owner) {
     const U64 table = *(U64*)owner - g_exe;
+    if (table == CREATOR_TABLE) { g_creator = owner; return; }
     for (const auto& c : CLASSES) {
         if (c.table != table) continue;
         Seen* put = nullptr;
@@ -178,6 +184,12 @@ void Install(U64 exeBase, void (*log)(const char*, ...)) {
                     Hooks::Put(g_patch[1], g_exe + CREATE, CREATE_IS, 18, (void*)&OnCreate, room + 64, (void**)&g_create);
     if (!ok) Remove();
     if (g_log) g_log("hud: %s", ok ? "ready" : "this version of the game is not the one it was made for - the HUD stays as it is");
+}
+bool InCreator() {
+    BYTE* const c = g_creator; if (!c) return false;
+    // Closing takes its scene (+8) away and its table with it.
+    __try { if (*(U64*)c - g_exe == CREATOR_TABLE && *(BYTE**)(c + 8)) return true; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    InterlockedCompareExchangePointer((void* volatile*)&g_creator, nullptr, c); return false;
 }
 void Remove() { for (Hooks::Patch& p : g_patch) Hooks::Take(p); }
 

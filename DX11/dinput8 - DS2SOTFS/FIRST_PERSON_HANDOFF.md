@@ -1,6 +1,33 @@
 # DS2 SOTFS first person - handoff (2026-09-25)
 
-## Update, December 27, 2026, late night (read this first)
+## Handoff, December 27, 2026 (read this first)
+**In this commit, tested, NOT installed and not seen in the game** (installed is still 4E8B0250):
+
+- **Head in first person.** The player saw it again in 4E8B0250. The pieces of the head were learned from draws while the head
+  bone was broken, but the game drops a whole face then, so it was never learned. Now they are learned from the poses
+  (`HeadBones`, `SeePiece` in `PoseUpdate`): 3 frames, and again (`Relearn`) when a piece comes late or changes. The head is
+  hidden only in draws for his own view. The older notes below about learning from draws and 60 frames no longer hold.
+- **Tab** now always opens Equipment (`g_topSeen` is cleared), and does nothing in the character creator.
+- **Tests are in `tests`** now. `build.ps1` first (makes `tests\build\build\DS2Configurator.dll`), then `runreal.ps1` (the game's own
+  code, mapped but not started), `runhud.ps1`, `runwin.ps1`, `runui.ps1` (these two need the installed settings file). All passed.
+- **Next:** install with the game closed (back up first), let the player look at first person, their shadow, the character
+  creator and the equipment screen, then read the `head:` lines in `DLLMods\DS2Configurator.log`.
+- **The larger project** (custom campaigns and the in-game editor), the user's rules and how to work:
+  https://github.com/Desgeras2/D3-Loader/blob/dr2otr/level-editor-plan/DX9/DX964%20Modern%20Loader/v2/Samples/ds2_campaigns/HANDOFF.md
+
+## Update, December 27, 2026, late night
+Installed build 4E8B0250: in the recommended controls left click is the right weapon, right click the left weapon, and Ctrl with
+either is the heavy attack (`Attacks`, `controls.cpp`; the game's own bindings, no hook). `Keyboard Version` 2 marks a preset that
+has them; an older one gets only the attacks changed, once. Not seen in the game yet. Before it:
+Installed build 540C8D48: the head again, not seen in the game yet. The player saw it in first person and missed it in the
+character creator. Two causes. (1) The pieces of the head were learned behind the loading screen of a new game, where
+nothing is drawn, so face and hair were never found; only frames in which his view drew him count now, and pieces that
+come late (hair, helmet) are found too. (2) A character built while the head was hidden took over the hidden value
+(player+0x83C is NaN) and nothing gave it back; now something does. `DLLMods\DS2Configurator.log` is always written, with
+lines that start with "head:" and "menu:" only, unless logging is on. Before it:
+Build A71750D5: head shown and reticle hidden in the character creator. The game leaves its camera and the
+"in a menu" flag as in play there, so the creator's scene (FeSceneTestCharaMaking, exe+0x10BB2F0) is watched for in
+hud.cpp (`Hud::InCreator`). Not seen in the game yet. Before it:
 Installed build A2899962 (the Early DLL is unchanged). BBE235E0 before it was played: its kick is in, its Next/Previous
 keys were not what was wanted, its equipment screen fix did not work, and his shadow had no head. This one is tested
 outside the game only, but on the game's own code: the test copies the exe into memory and runs the hooked functions.

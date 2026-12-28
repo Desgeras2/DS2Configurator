@@ -21,7 +21,8 @@
 //
 // THE KEY BINDINGS. [[exe + 0x16751F8] + 0x60] leads to them: [+8] has the list at
 // +0x60 and how many at +0x68, each one an action, a key and a modifier. A key is
-// its scan code + 0x45, below that the mouse: 6 wheel up, 7 wheel down, 0xD nothing.
+// its scan code + 0x45, below that the mouse: 0 left, 1 right, 6 wheel up, 7 wheel
+// down, 0xB and 0xC a double click of either, 0xD nothing.
 //     B084F0   (bindings, list, count) puts a list in force. The game's own Key
 //              Bindings screen ends with this call, and what is in force is what
 //              the game saves with its other settings
@@ -34,6 +35,7 @@
 #include "controls.h"
 #include "firstperson.h"
 #include "hook.h"
+#include "hud.h"
 #include "settings.h"
 
 namespace Controls {
@@ -257,10 +259,26 @@ static BYTE NextSpell(BYTE* bag) {
 
 // ---- the key bindings ----------------------------------------------------------------
 struct Bind { int action, key, with; };
-enum { NOTHING = 0xD, KEYBOARD = 0x46, MOST = 0x40, SHIFT = 0x2A, CTRL = 0x2B, WHEEL_UP = 6, WHEEL_DOWN = 7,
+enum { NOTHING = 0xD, KEYBOARD = 0x46, MOST = 0x40, SHIFT = 0x2A, CTRL = 0x2B, CLICK_LEFT = 0, CLICK_RIGHT = 1, WHEEL_UP = 6, WHEEL_DOWN = 7,
        K_TAB = 0x54, K_Q = 0x55, K_E = 0x57, K_F = 0x66, K_SHIFT = 0x6F, K_C = 0x73, K_N = 0x76, K_ALT = 0x7D, K_SPACE = 0x7E,
+       A_LEFT_LIGHT = 6, A_RIGHT_LIGHT = 7, A_LEFT_HEAVY = 8, A_RIGHT_HEAVY = 9,
        A_LEFT = 2, A_RIGHT = 3, A_START = 4, A_JUMP = 0xA, A_INTERACT = 0xC, A_ROLL = 0xD, A_USE = 0xE, A_TWO_HANDS = 0xF, A_CANCEL = 0x11, A_WALK = 0x29 };
 static bool InMenus(int action) { return action == 0x10 || action == 0x11 || (action >= 0x21 && action <= 0x28); }
+
+// One mouse button or wheel step for an action, alone or with a key held. The game
+// has one mouse entry for each action, so the action's old one is written over.
+static int Mouse(Bind* b, int n, int action, int key, int with) {
+    int at = -1; for (int i = 0; i < n; ++i) if (b[i].key == key && b[i].with == with && !InMenus(b[i].action)) { b[i].key = NOTHING; b[i].with = 0; }
+    for (int i = 0; i < n && at < 0; ++i) if (b[i].action == action && b[i].key < KEYBOARD) at = i;
+    if (at < 0) { if (n >= MOST) return n; at = n++; }
+    b[at] = { action, key, with }; return n;
+}
+// The left button is the right hand's and the right button the left hand's; with
+// Ctrl held the same button is the heavy attack, so no double click means one.
+static int Attacks(Bind* b, int n) {
+    n = Mouse(b, n, A_RIGHT_LIGHT, CLICK_LEFT, 0); n = Mouse(b, n, A_LEFT_LIGHT, CLICK_RIGHT, 0);
+    n = Mouse(b, n, A_RIGHT_HEAVY, CLICK_LEFT, CTRL); return Mouse(b, n, A_LEFT_HEAVY, CLICK_RIGHT, CTRL);
+}
 
 // The recommended controls, written into a copy of his own: what is not named here
 // stays as he has it, and a key that is needed is taken from what had it.
@@ -277,16 +295,14 @@ static int Recommend(Bind* b, int n) {
     for (int i = 0; i < n; ++i) if (b[i].with == SHIFT && b[i].key < KEYBOARD && (b[i].action == A_INTERACT || b[i].action == A_USE || b[i].action == A_JUMP)) { b[i].key = NOTHING; b[i].with = 0; }
     set(A_TWO_HANDS, K_ALT); set(A_WALK, K_N); set(A_INTERACT, K_E); set(A_USE, K_C); set(A_JUMP, K_SPACE); set(A_ROLL, K_SHIFT); set(A_CANCEL, K_Q);
     free(K_F, false); free(K_TAB, false);
-    auto wheel = [&](int action, int key) {
-        int at = -1; for (int i = 0; i < n; ++i) if (b[i].key == key && b[i].with == CTRL) { b[i].key = NOTHING; b[i].with = 0; }
-        for (int i = 0; i < n && at < 0; ++i) if (b[i].action == action && b[i].key < KEYBOARD) at = i;
-        if (at < 0) { if (n >= MOST) return; at = n++; }
-        b[at] = { action, key, CTRL };
-    };
-    wheel(A_RIGHT, WHEEL_UP); wheel(A_LEFT, WHEEL_DOWN);
-    return n;
+    n = Mouse(b, n, A_RIGHT, WHEEL_UP, CTRL); n = Mouse(b, n, A_LEFT, WHEEL_DOWN, CTRL);
+    return Attacks(b, n);
 }
 static int HashOf(const Bind* b, int n) { DWORD h = 2166136261u; for (int i = 0; i < n * (int)sizeof(Bind); ++i) h = (h ^ ((const BYTE*)b)[i]) * 16777619u; h &= 0xFFFFFF; return h ? (int)h : 1; }
+
+// A preset taken before the attacks were part of it (Keyboard Version 1) gets them once.
+enum { VERSION = 2 };
+static void Current() { if (keyboardVersion != VERSION) { keyboardVersion = VERSION; SettingChanged("Keyboard Version"); } if (!doubleClickFix) { doubleClickFix = true; SettingChanged("Double Click Fix"); } }
 
 static bool g_canBind = false; static volatile LONG g_apply = 0, g_bound = 0;
 static BYTE* Bindings() { BYTE* g = *(BYTE**)(g_exe + RVA_BINDINGS); BYTE** p = g ? *(BYTE***)(g + 0x60) : nullptr; return p ? *p : nullptr; }
@@ -301,10 +317,18 @@ static void Apply() {
     // If it never did, the next start has the old ones again and this is repeated.
     static bool done = false; static ULONGLONG at = 0, met = 0; const ULONGLONG now = GetTickCount64();
     const bool asked = InterlockedExchange(&g_apply, 0) != 0;
-    if (!asked && (done || keyboardPreset != 1 || !keyboardBefore || now - at < 500)) return;
+    const bool old = keyboardVersion < VERSION;
+    if (!asked && (done || keyboardPreset != 1 || (!keyboardBefore && !old) || now - at < 500)) return;
     at = now; BYTE* const o = Bindings(); Bind b[MOST]; int n = 0;
     if (!g_canBind || !ReadBinds(o, b, &n)) { if (asked) { InterlockedExchange(&g_apply, 1); } return; }
     const int was = HashOf(b, n);
+    if (!asked && old && (!keyboardBefore || was != keyboardBefore)) {        // the game kept the earlier ones: only the attacks change
+        if (!Player()) return;
+        n = Attacks(b, n); ((void (*)(BYTE*, const Bind*, int))(g_exe + RVA_BIND))(o, b, n); done = true; InterlockedIncrement(&g_bound);
+        keyboardBefore = HashOf(b, n) == was ? 0 : was; SettingChanged("Keyboard Before"); Current();
+        if (Say) Say("keyboard: attacks moved to the new buttons, %d bindings", n);
+        return;
+    }
     if (!asked && was != keyboardBefore) {
         if (!Player()) { met = 0; return; }
         if (!met) met = now; else if (now - met > 5000) { done = true; keyboardBefore = 0; SettingChanged("Keyboard Before"); }        // the game kept them
@@ -312,6 +336,7 @@ static void Apply() {
     }
     n = Recommend(b, n); ((void (*)(BYTE*, const Bind*, int))(g_exe + RVA_BIND))(o, b, n); done = true; InterlockedIncrement(&g_bound);
     if (asked) { keyboardBefore = HashOf(b, n) == was ? 0 : was; SettingChanged("Keyboard Before"); }
+    if (asked || old) Current();
     if (Say) Say("keyboard: recommended controls in force, %d bindings%s", n, asked ? "" : " (the game had not kept them)");
 }
 void UseRecommended() {
@@ -373,7 +398,7 @@ static void Held(BYTE* pad) {
         if (esc == 1) bits = (bits & ~(1ull << A_START)) | 1ull << A_CANCEL;
         const bool tab = Down(VK_TAB) && !Down(VK_MENU), tapped = tab && !tabWas; tabWas = tab;
         if (tapped && menu) { steps = g_child && g_byTab ? 2 : 1; back = 0; wait = now; }
-        else if (tapped && !other && g_top) { start = now + 60; g_wantEquipment = now + 2000; }
+        else if (tapped && !other && !Hud::InCreator() && g_top) { start = now + 60; g_wantEquipment = now + 2000; g_topSeen = 0; }
         if (now < start) bits |= 1ull << A_START;
         // One press of Cancel for each step out, each let go of before the next.
         if (steps && !back && now >= wait) back = now + 60;

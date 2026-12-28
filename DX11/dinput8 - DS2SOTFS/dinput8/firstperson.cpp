@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "firstperson.h"
 #include "hook.h"
+#include "hud.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -2842,7 +2843,8 @@ static V3    g_bodyAxis[4];                                     // right, up, fo
 static volatile LONG g_heldFrames = 0;
 static float g_heldGap = 0.0f;
 
-// The game's own "standing in a menu" flag: [[player+0xB8]+0x4CB].
+// The game's own "standing in a menu" flag, [[player+0xB8]+0x4CB]. The character
+// creator does not set it.
 static bool InMenu() {
     static bool was = false;
     bool now = false;
@@ -2851,6 +2853,7 @@ static bool InMenu() {
         unsigned char* chr = player ? *(unsigned char**)((unsigned char*)player + 0xB8) : nullptr;
         now = chr && chr[0x4CB] == 1;
     } __except (EXCEPTION_EXECUTE_HANDLER) { now = false; }
+    now = now || Hud::InCreator();
     if (now != was && Log) Log("menu: %s", now ? "open - head shown, arms at rest" : "closed");
     was = now;
     return now;
@@ -3264,6 +3267,13 @@ static void* HeldUpdate(unsigned char* self, void* a, void* b, void* c) {
 // Then his head is put back, and those bones are taken out for his view alone: the
 // draw is given a copy of the piece's bone matrices without them. The light's own
 // draws get the real ones.
+//
+// They are read from the pose of each piece, right after the game has made it
+// (PoseUpdate), never from what is drawn: a face without a head bone is not drawn at
+// all, so a draw never shows which bones it is missing. Every piece of him has a pose
+// of its own, the ten of his face (AppFgCtrl +0x28) like his armor.
+// A face or a helmet has no bones but the way up to his head: all of it goes. A body
+// has shoulders too: only what hangs on the head goes.
 //     drawn piece  +0x070 skeleton (+0x28 of it, +0x098: bones in his own space)
 //                  +0x080 how many   +0x0A8 bone matrices, 3 x 4 each
 //     draw list    +0x114 what is being drawn: 2 to 0x1E are the shadow maps
@@ -3280,14 +3290,16 @@ static Hooks::Patch g_skinPatch[3] = {};
 static bool g_skinsReady = false;
 enum { HEAD_SHOWN, HEAD_LEARN, HEAD_SPLIT, HEAD_OLD };          // old: gone from the shadow as well
 static volatile int g_headMode = HEAD_SHOWN;
-static int g_headSince = 0;                                      // the game's frame the learning began at
 static const int MAX_SKINS = 64, MAX_SKIN = 512, SKIN_SIZE = 0x2D0, ROW = 48;
 struct NoHead { float* raw; float* out[4]; int now; bool filled; };      // four: a batch is drawn some time after it is noted
-struct Skin { unsigned char* piece; const float* bones; int n, room, hidden; ULONGLONG seen; bool posed; unsigned char gone[MAX_SKIN]; NoHead of[2]; };
+struct Skin { unsigned char* piece; const float* bones; int n, room, hidden; ULONGLONG seen; unsigned char gone[MAX_SKIN]; NoHead of[2]; };
 static Skin g_skins[MAX_SKINS];
 static int  g_skinN = 0;
 static SRWLOCK g_skinLock = SRWLOCK_INIT;
 static volatile LONG g_headAway = 0, g_headLit = 0;
+static const int LEARN_FRAMES = 3;                               // every piece is posed once a frame
+static int  g_learnFrames = 0, g_learnLast = -1;                 // frames in which a pose of his had bones gone, and the last of them
+static volatile LONG g_headLate = 0;                             // pieces that came after his head was learned
 
 static int GameFrame() { unsigned char* s = *(unsigned char**)(g_base + RVA_GAME_SINGLETON); return s ? *(int*)(s + 0x104) : 0; }
 
@@ -3295,26 +3307,46 @@ static Skin* FindSkin(const unsigned char* piece) {
     for (int i = 0; i < g_skinN; i++) if (g_skins[i].piece == piece) return &g_skins[i];
     return nullptr;
 }
-// A piece of him, or, while learning, any piece at all: only his can have such bones.
-static void SeeSkin(unsigned char* piece, bool posed) {
+static void Relearn() { g_learnFrames = 0; g_learnLast = -1; g_headMode = HEAD_LEARN; }
+// Which of a piece's bones are his head, from a pose made while the head's own number is none.
+static int HeadBones(const unsigned char* piece, int n, unsigned char* gone) {
+    const unsigned char* skeleton = *(const unsigned char* const*)(piece + 0x78);
+    const float *own = *(const float* const*)(piece + 0x90), *whole = *(const float* const*)(piece + 0x98);
+    if (!skeleton || !whole) return 0;
+    const BoneLink* link = *(const BoneLink* const*)(skeleton + 0x20); if (!link) return 0;
+    const auto none = [](const float* b) { for (int k = 0; k < 11; k++) if (k != 3 && b[k] != b[k]) return true; return false; };      // place, turn, size
+    unsigned char now[MAX_SKIN] = {}, way[MAX_SKIN] = {}; int first = -1, many = 0;
+    for (int i = 0; i < n; i++) {
+        const int up = link[i].parent;
+        now[i] = none(whole + i * 12) || (own && none(own + i * 12)) || (up >= 0 && up < i && now[up]);
+        if (now[i]) { many++; if (first < 0) first = i; }
+    }
+    if (!many) return 0;
+    for (int i = link[first].parent, k = 0; i >= 0 && i < n && k < n; i = link[i].parent, k++) way[i] = 1;
+    bool body = false;                                          // a limb: a bone off the way to the head, with one of its own below it
+    for (int i = 1; i < n && !body; i++) { const int up = link[i].parent; body = !now[i] && !way[i] && up >= 0 && up < n && !now[up] && !way[up]; }
+    if (!body) { memset(now, 1, n); many = n; }
+    int fresh = 0; for (int i = 0; i < n; i++) if (now[i] && !gone[i]) { gone[i] = 1; fresh++; }
+    return fresh;
+}
+// A piece of him, just posed.
+static void SeePiece(unsigned char* piece) {
     if (!piece) return;
     const float* bones = *(const float* const*)(piece + 0xA8); const int n = *(const int*)(piece + 0x80);
     if (!bones || n <= 0 || n > MAX_SKIN) return;
-    const int mode = g_headMode;
-    int first = -1;
-    if (mode == HEAD_LEARN) for (int i = 0; i < n && first < 0; i++) if (bones[i * 12] != bones[i * 12] || bones[i * 12 + 3] != bones[i * 12 + 3]) first = i;
-    if (!posed && first < 0) return;
     AcquireSRWLockExclusive(&g_skinLock);
-    Skin* s = FindSkin(piece);
-    if (!s || s->bones != bones || s->n != n) {
-        if (!s && g_skinN < MAX_SKINS) s = &g_skins[g_skinN++];
-        if (s) { s->piece = piece; s->bones = bones; s->n = n; s->hidden = 0; s->posed = posed; memset(s->gone, 0, sizeof(s->gone)); s->of[0].filled = s->of[1].filled = false; }
-        if (mode == HEAD_SPLIT) { g_headMode = HEAD_LEARN; g_headSince = GameFrame(); }        // he put something on
-    }
-    if (s) {
-        s->seen = GetTickCount64(); s->posed |= posed;
-        if (first >= 0) for (int i = first; i < n; i++) if (!s->gone[i] && (bones[i * 12] != bones[i * 12] || bones[i * 12 + 3] != bones[i * 12 + 3])) { s->gone[i] = 1; s->hidden++; }
-    }
+    __try {
+        Skin* s = FindSkin(piece);
+        if (!s || s->bones != bones || s->n != n) {
+            if (!s && g_skinN < MAX_SKINS) s = &g_skins[g_skinN++];
+            if (s) { s->piece = piece; s->bones = bones; s->n = n; s->hidden = 0; memset(s->gone, 0, sizeof(s->gone)); s->of[0].filled = s->of[1].filled = false; }
+            if (g_headMode == HEAD_SPLIT && s) { InterlockedIncrement(&g_headLate); Relearn(); }      // he put something on
+        }
+        if (s) {
+            s->seen = GetTickCount64();
+            if (g_headMode == HEAD_LEARN) { s->hidden += HeadBones(piece, n, s->gone); if (s->hidden) { const int now = GameFrame(); if (now != g_learnLast) { g_learnLast = now; g_learnFrames++; } } }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
     ReleaseSRWLockExclusive(&g_skinLock);
 }
 static void ForgetSkins() { AcquireSRWLockExclusive(&g_skinLock); for (int i = 0; i < g_skinN; i++) g_skins[i].piece = nullptr; g_skinN = 0; ReleaseSRWLockExclusive(&g_skinLock); }
@@ -3332,7 +3364,13 @@ static bool SkinsLearned() {
         for (auto& of : s.of) { of.raw = (float*)m; m += s.n * ROW; for (auto& o : of.out) { o = (float*)m; m += s.n * ROW; } of.filled = false; }
     }
     ReleaseSRWLockExclusive(&g_skinLock);
-    if (with && room && Log) Log("head: out of his view only, still in his shadow - %d bones in %d of his %d pieces", bones, with, g_skinN);
+    if (with && room && Log) {
+        char each[400]; int used = 0; each[0] = 0;
+        AcquireSRWLockShared(&g_skinLock);
+        for (int i = 0; i < g_skinN && used < 380; i++) { const int k = _snprintf_s(each + used, sizeof(each) - used, _TRUNCATE, " %d/%d", g_skins[i].hidden, g_skins[i].n); if (k <= 0) break; used += k; }
+        ReleaseSRWLockShared(&g_skinLock);
+        Log("head: out of his view only, still in his shadow - %d bones in %d of his %d pieces, %ld came late; hidden of each:%s", bones, with, g_skinN, g_headLate, each);
+    }
     return with && room;
 }
 static const float* WithoutHead(Skin& s, int which, const float* now) {
@@ -3347,14 +3385,14 @@ static const float* WithoutHead(Skin& s, int which, const float* now) {
 }
 // The matrices a draw is to use, when they are not the piece's own.
 static bool HeadAway(unsigned char* piece, int kind, const float** bones, const float** own) {
-    if (g_headMode == HEAD_LEARN) { SeeSkin(piece, false); return false; }
+    const bool view = kind < 2 || kind > 0x1E;
     if (g_headMode != HEAD_SPLIT) return false;
     bool swap = false;
     AcquireSRWLockExclusive(&g_skinLock);
     __try {
         Skin* s = FindSkin(piece);
-        if (s && s->hidden && s->room >= s->n && *(const float* const*)(piece + 0xA8) == s->bones && *(const int*)(piece + 0x80) == s->n && (!s->posed || GetTickCount64() - s->seen < 500)) {
-            if (kind >= 2 && kind <= 0x1E) InterlockedIncrement(&g_headLit);
+        if (s && s->hidden && s->room >= s->n && *(const float* const*)(piece + 0xA8) == s->bones && *(const int*)(piece + 0x80) == s->n && GetTickCount64() - s->seen < 500) {
+            if (!view) InterlockedIncrement(&g_headLit);
             else {
                 *bones = WithoutHead(*s, 0, s->bones);
                 const float* o = own ? *(const float* const*)(piece + 0x98) : nullptr;
@@ -3404,11 +3442,12 @@ static void InstallSkins() {
 static void ApplyHeadHide();
 static void* PoseUpdate(unsigned char* self, void* a, void* b, void* c) {
     // Here too: in some menus the turn hook, which also does this, does not run.
-    __try { if ((g_hideHead || g_headTaken || g_headMode) && IsPlayers(self)) { if (g_headMode == HEAD_LEARN || g_headMode == HEAD_SPLIT) SeeSkin(*(unsigned char**)(self + 0x18), true); ApplyHeadHide(); } } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    __try { if ((g_hideHead || g_headTaken || g_headMode) && IsPlayers(self)) { ApplyHeadHide(); } } __except (EXCEPTION_EXECUTE_HANDLER) {}
     AcquireSRWLockExclusive(&g_rigLock);
     __try { if (g_movedN) GiveBack(*(unsigned char**)(self + 0x18)); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     ReleaseSRWLockExclusive(&g_rigLock);
     void* r = g_poseUpdate(self, a, b, c);
+    __try { if ((g_headMode == HEAD_LEARN || g_headMode == HEAD_SPLIT) && IsPlayers(self)) SeePiece(*(unsigned char**)(self + 0x18)); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     if (g_pivotFromBody) {
         LARGE_INTEGER t0, t1;
         QueryPerformanceCounter(&t0);
@@ -4387,7 +4426,7 @@ static void ReportLockDiff(void* obj) {
 // It is restored on the way out, so turning it off puts the head straight
 // back. The original is captured before the first write, never after.
 static const size_t OFF_HEAD_IN_PLAYER = 0x83C;
-static float g_headOriginal = 0.0f;
+static float g_headOriginal = 1.0f;              // what the game has there for everyone
 static void* g_headOf = nullptr;                // a load makes a new one
 
 static void ApplyHeadHide() {
@@ -4402,20 +4441,13 @@ static void ApplyHeadHide() {
     __try {
         if (!g_hideHead || !ours) g_headMode = HEAD_SHOWN;
         else if (g_headMode == HEAD_SHOWN) {
-            ForgetSkins(); g_headSince = GameFrame(); g_headMode = g_skinsReady ? HEAD_LEARN : HEAD_OLD;
-        } else if (g_headMode == HEAD_LEARN) {
-            // The bones follow within a frame or two; the first few may still be whole.
-            const int frames = GameFrame() - g_headSince;
-            if (frames < 0) g_headSince = GameFrame();
-            else if (frames >= 8 && SkinsLearned()) g_headMode = HEAD_SPLIT;
-            else if (frames >= 60) { g_headMode = HEAD_OLD; if (Log) Log("head: none of his %d drawn pieces lost a bone - gone from his shadow too", g_skinN); }
-        }
+            ForgetSkins(); if (g_skinsReady) Relearn(); else g_headMode = HEAD_OLD;
+        } else if (g_headMode == HEAD_LEARN && g_learnFrames >= LEARN_FRAMES && SkinsLearned()) g_headMode = HEAD_SPLIT;
         if (g_headMode == HEAD_LEARN || g_headMode == HEAD_OLD) {
             if (!g_headTaken) {
-                g_headOriginal = *v;
                 // Never capture a NaN as "the original" - if a previous write
                 // is still standing, restoring it would restore the hiding.
-                if (g_headOriginal != g_headOriginal) return;
+                if (*v == *v) g_headOriginal = *v;
                 g_headTaken = true;
                 if (Log) Log("head: hiding via player+0x%zX (was %.3f)",
                              OFF_HEAD_IN_PLAYER, g_headOriginal);
@@ -4426,6 +4458,10 @@ static void ApplyHeadHide() {
             *v = g_headOriginal;
             g_headTaken = false;
             if (Log) Log("head: restored to %.3f", g_headOriginal);
+        } else if (*v != *v) {
+            // Made from him while he was hidden (a new character, the creator): it never had a head to give back.
+            *v = g_headOriginal;
+            if (Log) Log("head: a new character came without one - given back, %.3f", g_headOriginal);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }

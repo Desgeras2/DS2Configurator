@@ -22,8 +22,8 @@ bool threadRunning = true;
 
 // --- the log ----------------------------------------------------------------
 //
-// Off unless the config asks for it, so the shipping mod still writes nothing
-// to disk. One handle is opened and held: a log that opens and closes the file
+// Off unless the config asks for it, save for the few lines about his head and
+// menus (KeyLine), which are always written. One handle is opened and held: a log that opens and closes the file
 // per line is a log that changes the timing of what it is measuring, and the
 // probe below runs while the game is walking.
 static FILE*           g_log = nullptr;
@@ -39,8 +39,9 @@ static std::string ModDirectory() {
     return path;
 }
 
+static bool KeyLine(const char* fmt) { return !strncmp(fmt, "head: ", 6) || !strncmp(fmt, "menu: ", 6); }
 void Log(const char* fmt, ...) {
-    if (!g_logReady || !g_log || !(enableLog || firstPersonProbe)) return;
+    if (!g_logReady || !g_log || !(enableLog || firstPersonProbe || KeyLine(fmt))) return;
     EnterCriticalSection(&g_logLock);
     va_list ap;
     va_start(ap, fmt);
@@ -221,7 +222,7 @@ float dualWieldAngle = 8.0f;                    // each weapon outward, degrees
 float hudScale = 1.0f, hudMargin = 1.0f, hudX[6] = {}, hudY[6] = {};
 int   menuKey = VK_OEM_3;                       // ` on a US keyboard
 int   kickKey = 'C', hotkey[8] = { '1', '2', '3', '4', '5', '6', '7', '8' }, hotkeyItem[8] = {};
-int   keyboardPreset = 0, keyboardBefore = 0;
+int   keyboardPreset = 0, keyboardBefore = 0, keyboardVersion = 1;
 
 // The camera's yaw, in radians, at +0x6CC of the camera ORIENTATION object.
 //
@@ -312,7 +313,7 @@ static const struct { const char* key; float* number; bool* flag; bool flipped; 
     { "HUD Boss Health X", &hudX[4] }, { "HUD Boss Health Y", &hudY[4] },
     { "HUD Status Buildup X", &hudX[5] }, { "HUD Status Buildup Y", &hudY[5] },
     { "First Person Key", nullptr, nullptr, false, &firstPersonToggleKey }, { "Menu Key", nullptr, nullptr, false, &menuKey },
-    { "Kick Key", nullptr, nullptr, false, &kickKey }, { "Keyboard Preset", nullptr, nullptr, false, nullptr, &keyboardPreset }, { "Keyboard Before", nullptr, nullptr, false, nullptr, &keyboardBefore },
+    { "Kick Key", nullptr, nullptr, false, &kickKey }, { "Keyboard Preset", nullptr, nullptr, false, nullptr, &keyboardPreset }, { "Keyboard Before", nullptr, nullptr, false, nullptr, &keyboardBefore }, { "Keyboard Version", nullptr, nullptr, false, nullptr, &keyboardVersion },
     { "Hotkey 1 Key", nullptr, nullptr, false, &hotkey[0] }, { "Hotkey 1 Item", nullptr, nullptr, false, nullptr, &hotkeyItem[0] },
     { "Hotkey 2 Key", nullptr, nullptr, false, &hotkey[1] }, { "Hotkey 2 Item", nullptr, nullptr, false, nullptr, &hotkeyItem[1] },
     { "Hotkey 3 Key", nullptr, nullptr, false, &hotkey[2] }, { "Hotkey 3 Item", nullptr, nullptr, false, nullptr, &hotkeyItem[2] },
@@ -573,10 +574,9 @@ static void ApplyFirstPerson() {
 
 DWORD WINAPI MonitorThreadProc(LPVOID lpParam) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-    // The config decides whether there is a log at all, so it is read before
-    // anything that would want to write one.
+    // The config decides how much is logged, so it is read before the first line.
     LoadConfig();
-    if (enableLog || firstPersonProbe) OpenLog();
+    OpenLog();
     Log("DS2Configurator: base %p", (void*)baseAddress);
 
     FindAddresses();
@@ -623,7 +623,6 @@ DWORD WINAPI MonitorThreadProc(LPVOID lpParam) {
         // Before UpdateCamera, so a V press hands Height back in the same tick.
         FirstPerson::SetHeadCamera(firstPersonActive && firstPersonHeadCamera, firstPersonEyeBias);
         UpdateCamera();                         // reads the file again when it was changed
-        if (enableLog || firstPersonProbe) OpenLog();
         ApplyFirstPerson();
         FirstPerson::Poll();
         Hud::Poll();
