@@ -16,6 +16,7 @@ extern float dualWieldSpacing, dualWieldAngle;
 extern float hudScale, hudMargin, hudX[6], hudY[6];     // hud.h names the six
 extern int   firstPersonToggleKey, menuKey;
 extern int   kickKey, hotkey[8], hotkeyItem[8];         // a key each, and the item or spell it selects (0 none)
+extern int   keyboardSense;                             // the mouse sensitivity a new save gets, 0 to 100 as the game counts
 extern int   keyboardPreset, keyboardBefore, keyboardVersion;           // 0 not asked, 1 recommended controls, 2 his own; the bindings they replaced
 
 // Saved a moment after the last change: only that key's line in the file is

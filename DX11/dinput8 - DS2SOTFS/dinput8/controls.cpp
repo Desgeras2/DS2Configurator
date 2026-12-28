@@ -51,7 +51,10 @@ static const BYTE INPUT_IS[15] = { 0x4C,0x8B,0xDC,0x48,0x81,0xEC,0xF8,0x00,0x00,
 static const BYTE HELD_IS[18]  = { 0x48,0x89,0x83,0x00,0x01,0x00,0x00,0x48,0x8B,0x43,0x28,0x48,0x89,0x83,0x20,0x01,0x00,0x00 };
 static const BYTE BIND_IS[15]  = { 0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x20 };
 static const BYTE TEXT_IS[16]  = { 0x48,0x89,0x6C,0x24,0x18,0x48,0x89,0x74,0x24,0x20,0x41,0x56,0x48,0x83,0xEC,0x20 };
-static const U64 RVA_INPUT = 0xB08660, RVA_HELD = 0xB09B5B, RVA_BIND = 0xB084F0, RVA_BINDINGS = 0x16751F8, RVA_TEXT = 0x503620;
+static const BYTE DEFAULTS_IS[16] = { 0x48,0x89,0x54,0x24,0x10,0x48,0x89,0x4C,0x24,0x08,0x55,0x53,0x56,0x57,0x41,0x55 };
+static const BYTE HEAP_IS[16] = { 0x48,0x83,0xEC,0x28,0xE8,0xC7,0x0D,0x00,0x00,0x48,0x83,0xC0,0x28,0x48,0x83,0xC4 };
+static const BYTE SENSE_IS[16] = { 0x48,0x8B,0x02,0x48,0x89,0x41,0x14,0x48,0x8B,0x42,0x08,0x48,0x89,0x41,0x1C,0x8B };
+static const U64 RVA_INPUT = 0xB08660, RVA_HELD = 0xB09B5B, RVA_BIND = 0xB084F0, RVA_BINDINGS = 0x16751F8, RVA_TEXT = 0x503620, RVA_DEFAULTS = 0x2EC290, RVA_HEAP = 0x833DC0, RVA_SETSENSE = 0x19D870;
 static const U64 RVA_TOP_SLOT = 0x10B6808, RVA_TOP = 0xA5DD0, RVA_BAG = 0x10C4408;
 static const U64 RVA_PAD = 0x364E49;            // behind its test for no device
 static const U64 RVA_KIND = 0x396680, RVA_ITEM = 0x1B27C0, RVA_SPELL = 0x1B2870;
@@ -260,9 +263,9 @@ static BYTE NextSpell(BYTE* bag) {
 // ---- the key bindings ----------------------------------------------------------------
 struct Bind { int action, key, with; };
 enum { NOTHING = 0xD, KEYBOARD = 0x46, MOST = 0x40, SHIFT = 0x2A, CTRL = 0x2B, CLICK_LEFT = 0, CLICK_RIGHT = 1, WHEEL_UP = 6, WHEEL_DOWN = 7,
-       K_TAB = 0x54, K_Q = 0x55, K_E = 0x57, K_F = 0x66, K_SHIFT = 0x6F, K_C = 0x73, K_N = 0x76, K_ALT = 0x7D, K_SPACE = 0x7E,
+       K_TAB = 0x54, K_Q = 0x55, K_E = 0x57, K_ENTER = 0x61, K_F = 0x66, K_SHIFT = 0x6F, K_C = 0x73, K_N = 0x76, K_ALT = 0x7D, K_SPACE = 0x7E,
        A_LEFT_LIGHT = 6, A_RIGHT_LIGHT = 7, A_LEFT_HEAVY = 8, A_RIGHT_HEAVY = 9,
-       A_LEFT = 2, A_RIGHT = 3, A_START = 4, A_JUMP = 0xA, A_INTERACT = 0xC, A_ROLL = 0xD, A_USE = 0xE, A_TWO_HANDS = 0xF, A_CANCEL = 0x11, A_WALK = 0x29 };
+       A_LEFT = 2, A_RIGHT = 3, A_START = 4, A_JUMP = 0xA, A_INTERACT = 0xC, A_ROLL = 0xD, A_USE = 0xE, A_TWO_HANDS = 0xF, A_CONFIRM = 0x10, A_CANCEL = 0x11, A_MENU_USE = 0x27, A_WALK = 0x29 };
 static bool InMenus(int action) { return action == 0x10 || action == 0x11 || (action >= 0x21 && action <= 0x28); }
 
 // One mouse button or wheel step for an action, alone or with a key held. The game
@@ -280,6 +283,21 @@ static int Attacks(Bind* b, int n) {
     n = Mouse(b, n, A_RIGHT_HEAVY, CLICK_LEFT, CTRL); return Mouse(b, n, A_LEFT_HEAVY, CLICK_RIGHT, CTRL);
 }
 
+// E says yes to a message, a pickup and a choice, as it does to what stands before
+// him; the key that did (Enter) goes on doing it. The game has them on one key too.
+// What E did in the menus goes to C, which uses an item in the world as well.
+static int Confirm(Bind* b, int n) {
+    auto clear = [&](int key, int but) { for (int i = 0; i < n; ++i) if (b[i].key == key && !b[i].with && b[i].action != but && InMenus(b[i].action)) b[i].key = NOTHING; };
+    auto find = [&](int action, int key) { for (int i = 0; i < n; ++i) if (b[i].action == action && !b[i].with && (key ? b[i].key == key : b[i].key >= KEYBOARD || b[i].key == NOTHING)) return i; return -1; };
+    if (find(A_MENU_USE, K_C) < 0) { clear(K_C, A_MENU_USE); int at = find(A_MENU_USE, 0); if (at < 0 && n < MOST) at = n++; if (at >= 0) b[at] = { A_MENU_USE, K_C, 0 }; }
+    clear(K_E, A_CONFIRM); if (find(A_CONFIRM, K_E) >= 0) return n;
+    int at = find(A_CONFIRM, 0), also = at >= 0 && b[at].key >= KEYBOARD ? b[at].key : K_ENTER; if (at < 0) { if (n >= MOST) return n; at = n++; }
+    b[at] = { A_CONFIRM, K_E, 0 };
+    bool taken = false; for (int i = 0; i < n; ++i) taken |= b[i].key == also && !b[i].with && InMenus(b[i].action);
+    if (!taken && n < MOST) b[n++] = { A_CONFIRM, also, 0 };
+    return n;
+}
+
 // The recommended controls, written into a copy of his own: what is not named here
 // stays as he has it, and a key that is needed is taken from what had it.
 static int Recommend(Bind* b, int n) {
@@ -293,18 +311,18 @@ static int Recommend(Bind* b, int n) {
     };
     // Shift is a key of its own now: what the mouse did with it held goes.
     for (int i = 0; i < n; ++i) if (b[i].with == SHIFT && b[i].key < KEYBOARD && (b[i].action == A_INTERACT || b[i].action == A_USE || b[i].action == A_JUMP)) { b[i].key = NOTHING; b[i].with = 0; }
-    set(A_TWO_HANDS, K_ALT); set(A_WALK, K_N); set(A_INTERACT, K_E); set(A_USE, K_C); set(A_JUMP, K_SPACE); set(A_ROLL, K_SHIFT); set(A_CANCEL, K_Q);
+    set(A_TWO_HANDS, K_ALT); set(A_WALK, K_N); set(A_INTERACT, K_E); set(A_USE, K_C); set(A_JUMP, K_SPACE); set(A_ROLL, K_SHIFT); set(A_CANCEL, K_Q); n = Confirm(b, n);
     free(K_F, false); free(K_TAB, false);
     n = Mouse(b, n, A_RIGHT, WHEEL_UP, CTRL); n = Mouse(b, n, A_LEFT, WHEEL_DOWN, CTRL);
     return Attacks(b, n);
 }
 static int HashOf(const Bind* b, int n) { DWORD h = 2166136261u; for (int i = 0; i < n * (int)sizeof(Bind); ++i) h = (h ^ ((const BYTE*)b)[i]) * 16777619u; h &= 0xFFFFFF; return h ? (int)h : 1; }
 
-// A preset taken before the attacks were part of it (Keyboard Version 1) gets them once.
-enum { VERSION = 2 };
+// 2: with the attacks. 3: E confirms, and the mouse sensitivity.
+enum { VERSION = 3 };
 static void Current() { if (keyboardVersion != VERSION) { keyboardVersion = VERSION; SettingChanged("Keyboard Version"); } if (!doubleClickFix) { doubleClickFix = true; SettingChanged("Double Click Fix"); } }
 
-static bool g_canBind = false; static volatile LONG g_apply = 0, g_bound = 0;
+static bool g_canBind = false, g_canReset = false, g_canSense = false; static volatile LONG g_apply = 0, g_bound = 0;
 static BYTE* Bindings() { BYTE* g = *(BYTE**)(g_exe + RVA_BINDINGS); BYTE** p = g ? *(BYTE***)(g + 0x60) : nullptr; return p ? *p : nullptr; }
 static bool ReadBinds(BYTE* o, Bind* b, int* n) {
     BYTE* const has = o ? *(BYTE**)(o + 8) : nullptr; const Bind* list = has ? *(Bind**)(has + 0x60) : nullptr; *n = has ? *(int*)(has + 0x68) : 0;
@@ -312,32 +330,74 @@ static bool ReadBinds(BYTE* o, Bind* b, int* n) {
     for (int i = 0; i < *n; ++i) { b[i] = list[i]; if ((unsigned)b[i].action > 0x30) return false; }
     return true;
 }
+static void PutBinds(BYTE* o, const Bind* b, int n) { ((void (*)(BYTE*, const Bind*, int))(g_exe + RVA_BIND))(o, b, n); InterlockedIncrement(&g_bound); }
+
+// The game's own set, from where its Key Bindings screen takes it for a reset.
+static int g_defaults = 0; static Bind g_default[MOST];
+static void ReadDefaults() {
+    static int tries = 0; if (g_defaults || !g_canReset || tries >= 3) return; ++tries;
+    BYTE* const g = *(BYTE**)(g_exe + RVA_BINDINGS); if (!g) return;
+    void** const of = *(void***)g; if (of[0x100 / 8] != (void*)(g_exe + RVA_DEFAULTS)) return;
+    void* const heap = ((void* (*)())(g_exe + RVA_HEAP))(); if (!heap) return;
+    void** const can = *(void***)heap; DWORD room = 0; const DWORD* const what = ((const DWORD* (*)(void*, DWORD*, int))can[0x18 / 8])(heap, &room, 0); if (!what || !(*what >> 5 & 1)) return;
+    struct { Bind *first, *last, *end; void* heap; } list = { nullptr, nullptr, nullptr, heap };
+    ((void (*)(BYTE*, void*))of[0x100 / 8])(g, &list);
+    const int n = list.first ? (int)(list.last - list.first) : 0; if (n >= 20 && n <= MOST) { memcpy(g_default, list.first, n * sizeof(Bind)); g_defaults = n; }
+    if (list.first) ((void (*)(void*, void*))can[0x68 / 8])(heap, list.first);
+}
+static bool IsDefault(const Bind* b, int n) { return g_defaults && n == g_defaults && !memcmp(b, g_default, n * sizeof(Bind)); }
+static bool Has(const Bind* b, int n, int action, int key) { for (int i = 0; i < n; ++i) if (b[i].action == action && b[i].key == key && !b[i].with) return true; return false; }
+static bool Ours(const Bind* b, int n) { return Has(b, n, A_TWO_HANDS, K_ALT) && Has(b, n, A_WALK, K_N) && Has(b, n, A_INTERACT, K_E) && Has(b, n, A_USE, K_C) && Has(b, n, A_JUMP, K_SPACE) && Has(b, n, A_ROLL, K_SHIFT) && Has(b, n, A_CANCEL, K_Q); }
+
+// The mouse sensitivity: 0 to 100 in the save's settings, 50 in a new one, ten a step
+// in the game's own menu. It is set by the game's own setter for that block.
+enum { SENSE = 0x14, SENSE_NEW = 50 };
+static BYTE* Options() { BYTE* s = *(BYTE**)(g_exe + RVA_SINGLETON); s = s ? *(BYTE**)(s + 0xA8) : nullptr; return s ? *(BYTE**)(s + 0xC8) : nullptr; }
+static void SetSense(int v) {
+    BYTE* const o = Options(); if (!g_canSense || !o || v < 0 || v > 100 || o[SENSE] > 100 || o[SENSE] == v) return;
+    BYTE block[0x14]; memcpy(block, o + SENSE, sizeof block); const int was = block[0]; block[0] = (BYTE)v;
+    ((void (*)(BYTE*, const BYTE*))(g_exe + RVA_SETSENSE))(o, block); if (Say) Say("keyboard: mouse sensitivity %d, was %d", o[SENSE], was);
+}
+
+// The controls belong to a save. So with the recommended ones on, each save that
+// still has the game's own set gets them as it is loaded: a new character, a new
+// campaign. A set of his own is never written over. In the middle of play nothing
+// is touched: the game's Key Bindings screen is his.
 static void Apply() {
-    // The game writes the bindings to disk with its other settings, in its own time.
-    // If it never did, the next start has the old ones again and this is repeated.
-    static bool done = false; static ULONGLONG at = 0, met = 0; const ULONGLONG now = GetTickCount64();
+    static ULONGLONG at = 0, met = 0; static int sense = -1, tries = 0; static bool ours = false, reset = false; const ULONGLONG now = GetTickCount64();
     const bool asked = InterlockedExchange(&g_apply, 0) != 0;
-    const bool old = keyboardVersion < VERSION;
-    if (!asked && (done || keyboardPreset != 1 || (!keyboardBefore && !old) || now - at < 500)) return;
+    if (!asked && (keyboardPreset != 1 || now - at < 500)) return;
     at = now; BYTE* const o = Bindings(); Bind b[MOST]; int n = 0;
-    if (!g_canBind || !ReadBinds(o, b, &n)) { if (asked) { InterlockedExchange(&g_apply, 1); } return; }
+    if (!g_canBind || !ReadBinds(o, b, &n)) { if (asked) InterlockedExchange(&g_apply, 1); return; }
     const int was = HashOf(b, n);
-    if (!asked && old && (!keyboardBefore || was != keyboardBefore)) {        // the game kept the earlier ones: only the attacks change
-        if (!Player()) return;
-        n = Attacks(b, n); ((void (*)(BYTE*, const Bind*, int))(g_exe + RVA_BIND))(o, b, n); done = true; InterlockedIncrement(&g_bound);
+    if (asked) {
+        n = Recommend(b, n); PutBinds(o, b, n); reset = false; ours = true; tries = 0;
         keyboardBefore = HashOf(b, n) == was ? 0 : was; SettingChanged("Keyboard Before"); Current();
-        if (Say) Say("keyboard: attacks moved to the new buttons, %d bindings", n);
+        if (keyboardSense != SENSE_BEST) { keyboardSense = SENSE_BEST; SettingChanged("Keyboard Sensitivity"); } SetSense(keyboardSense); sense = -1;
+        if (Say) Say("keyboard: recommended controls in force, %d bindings", n);
         return;
     }
-    if (!asked && was != keyboardBefore) {
-        if (!Player()) { met = 0; return; }
-        if (!met) met = now; else if (now - met > 5000) { done = true; keyboardBefore = 0; SettingChanged("Keyboard Before"); }        // the game kept them
-        return;
+    ReadDefaults(); const bool own = IsDefault(b, n);
+    if (!Player()) met = 0; else if (!met) met = now;
+    if (met && now - met > 3000) {                       // he plays
+        if (own && ours) { reset = true; if (Say) Say("keyboard: he reset the key bindings, they stay that way"); }
+        ours = !own;
+        if (keyboardBefore && was != keyboardBefore && now - met > 5000) { keyboardBefore = 0; SettingChanged("Keyboard Before"); }      // the game kept them
+        const BYTE* const s = Options(); const int v = g_canSense && s && s[SENSE] <= 100 ? s[SENSE] : -1;
+        if (sense >= 0 && v >= 0 && v != sense && v != keyboardSense) { keyboardSense = v; SettingChanged("Keyboard Sensitivity"); }      // what he chose is what a new save gets
+        sense = v; return;
     }
-    n = Recommend(b, n); ((void (*)(BYTE*, const Bind*, int))(g_exe + RVA_BIND))(o, b, n); done = true; InterlockedIncrement(&g_bound);
-    if (asked) { keyboardBefore = HashOf(b, n) == was ? 0 : was; SettingChanged("Keyboard Before"); }
-    if (asked || old) Current();
-    if (Say) Say("keyboard: recommended controls in force, %d bindings%s", n, asked ? "" : " (the game had not kept them)");
+    sense = -1; const char* what = nullptr;
+    if (own ? !reset : keyboardBefore && was == keyboardBefore) {
+        if (tries >= 5) return; ++tries;
+        n = Recommend(b, n); what = own ? "a save with the game's own keys" : "the game had not kept them";
+    } else {
+        tries = 0;
+        if (Ours(b, n) && Has(b, n, A_MENU_USE, K_E)) { if (keyboardVersion < 2) n = Attacks(b, n); n = Confirm(b, n); what = "E confirms now"; }        // from before that was part of it
+    }
+    if (what) { PutBinds(o, b, n); Current(); if (Say) Say("keyboard: recommended controls in force, %d bindings (%s)", n, what); }
+    ours = !own || what;
+    if (Ours(b, n)) { const BYTE* const s = Options(); if (s && s[SENSE] == SENSE_NEW) SetSense(keyboardSense); }
 }
 void UseRecommended() {
     keyboardPreset = 1; SettingChanged("Keyboard Preset"); InterlockedExchange(&g_apply, 1);
@@ -444,6 +504,8 @@ void Install(U64 exe, void (*log)(const char*, ...)) {
     const bool spell = Hooks::Put(g_patch[3], exe + RVA_SPELL, SPELL_IS, sizeof SPELL_IS, (void*)&NextSpell, room + 192, (void**)&g_nextSpell);
     g_canKick = kind; g_canItem = item; g_canSpell = spell;
     g_canName = Is(RVA_TEXT, TEXT_IS, sizeof TEXT_IS); g_canBind = Is(RVA_BIND, BIND_IS, sizeof BIND_IS);
+    g_canReset = Is(RVA_DEFAULTS, DEFAULTS_IS, sizeof DEFAULTS_IS) && Is(RVA_HEAP, HEAP_IS, sizeof HEAP_IS); g_canSense = Is(RVA_SETSENSE, SENSE_IS, sizeof SENSE_IS);
+    if (Say) Say("keyboard: the game's own set %s, sensitivity %s", g_canReset ? "ready" : "NOT found", g_canSense ? "ready" : "NOT found");
     const bool input = g_canBind && Hooks::Put(g_patch[4], exe + RVA_INPUT, INPUT_IS, sizeof INPUT_IS, (void*)&Input, room + 256, (void**)&g_input);
     const bool held = PutHeld(room + 320, room + 384);
     if (held) TakeTop();

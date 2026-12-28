@@ -222,7 +222,7 @@ float dualWieldAngle = 8.0f;                    // each weapon outward, degrees
 float hudScale = 1.0f, hudMargin = 1.0f, hudX[6] = {}, hudY[6] = {};
 int   menuKey = VK_OEM_3;                       // ` on a US keyboard
 int   kickKey = 'C', hotkey[8] = { '1', '2', '3', '4', '5', '6', '7', '8' }, hotkeyItem[8] = {};
-int   keyboardPreset = 0, keyboardBefore = 0, keyboardVersion = 1;
+int   keyboardPreset = 0, keyboardBefore = 0, keyboardVersion = 1, keyboardSense = 10;
 
 // The camera's yaw, in radians, at +0x6CC of the camera ORIENTATION object.
 //
@@ -313,7 +313,7 @@ static const struct { const char* key; float* number; bool* flag; bool flipped; 
     { "HUD Boss Health X", &hudX[4] }, { "HUD Boss Health Y", &hudY[4] },
     { "HUD Status Buildup X", &hudX[5] }, { "HUD Status Buildup Y", &hudY[5] },
     { "First Person Key", nullptr, nullptr, false, &firstPersonToggleKey }, { "Menu Key", nullptr, nullptr, false, &menuKey },
-    { "Kick Key", nullptr, nullptr, false, &kickKey }, { "Keyboard Preset", nullptr, nullptr, false, nullptr, &keyboardPreset }, { "Keyboard Before", nullptr, nullptr, false, nullptr, &keyboardBefore }, { "Keyboard Version", nullptr, nullptr, false, nullptr, &keyboardVersion },
+    { "Kick Key", nullptr, nullptr, false, &kickKey }, { "Keyboard Preset", nullptr, nullptr, false, nullptr, &keyboardPreset }, { "Keyboard Before", nullptr, nullptr, false, nullptr, &keyboardBefore }, { "Keyboard Version", nullptr, nullptr, false, nullptr, &keyboardVersion }, { "Keyboard Sensitivity", nullptr, nullptr, false, nullptr, &keyboardSense },
     { "Hotkey 1 Key", nullptr, nullptr, false, &hotkey[0] }, { "Hotkey 1 Item", nullptr, nullptr, false, nullptr, &hotkeyItem[0] },
     { "Hotkey 2 Key", nullptr, nullptr, false, &hotkey[1] }, { "Hotkey 2 Item", nullptr, nullptr, false, nullptr, &hotkeyItem[1] },
     { "Hotkey 3 Key", nullptr, nullptr, false, &hotkey[2] }, { "Hotkey 3 Item", nullptr, nullptr, false, nullptr, &hotkeyItem[2] },

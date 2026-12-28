@@ -1,16 +1,27 @@
 # DS2 SOTFS first person - handoff (2026-09-25)
 
 ## Handoff, December 27, 2026 (read this first)
-**In this commit, tested, NOT installed and not seen in the game** (installed is still 4E8B0250):
+**Tested and installed December 27, 2026 (build 8122D0F6, was 4E8B0250), not seen in the game yet:**
 
 - **Head in first person.** The player saw it again in 4E8B0250. The pieces of the head were learned from draws while the head
   bone was broken, but the game drops a whole face then, so it was never learned. Now they are learned from the poses
   (`HeadBones`, `SeePiece` in `PoseUpdate`): 3 frames, and again (`Relearn`) when a piece comes late or changes. The head is
   hidden only in draws for his own view. The older notes below about learning from draws and 60 frames no longer hold.
 - **Tab** now always opens Equipment (`g_topSeen` is cleared), and does nothing in the character creator.
-- **Tests are in `tests`** now. `build.ps1` first (makes `tests\build\build\DS2Configurator.dll`), then `runreal.ps1` (the game's own
+- **Build D7D85DBA (installed the same night, was 8122D0F6)** adds `DS2Configurator_StandAside(int on)` for the campaigns' level
+  editor: while it is 1 the player is seen from outside, whatever camera is up. `realtest.cpp` covers it.
+- **Build 15A9C3ED (installed December 28, 2026, was D7D85DBA, not played)** adds the page **Campaigns** (`CampaignsPage` in `menu.cpp`): play,
+  edit or start a custom campaign. It shows only while `DS2Campaigns.dll` is loaded. When the level editor opens from it, the pointer stays with the editor (`AfterClose`).
+- **Build 9FBD1D5A (installed December 28, 2026, was AE8B0887, not played)**: whoever said yes to Recommended Controls gets them on every new save, profile and campaign by itself; `E` is Confirm too (picking up,
+  messages); mouse sensitivity is one above the lowest (option byte +0x14 = 10). `controls.cpp`, the page that asks in `menu.cpp`, tests in `realtest.cpp`.
+- **Build AE8B0887 (installed December 28, 2026, was ED892220, played)**: the reticle is drawn only while the game shows its HUD, and never over the level editor
+  (the user: "reticle should only be visible if other hud elements are visible"). The game counts how many times over each element is hidden (scene + 0x18: 0x505D30 up, 0x505D20 down)
+  and draws it only at 0 or less; `Hud::Shown()` asks for the bars, the equipment and the souls. Log: `hud: on screen` / `hud: off screen, and the reticle with it`.
+- **Build ED892220 (installed December 28, 2026, was 15A9C3ED, played)**: the menu also opens over the level editor (`over` in `Begin`), unless something is typed or dragged there
+  (`CampaignsMenu_Editing`); `DS2Configurator_MenuOpen` tells the editor to wait. Needs the `DS2Campaigns.dll` of the same day: with an older one the page is not shown. `uitest.cpp` covers it.
+- **Tests are in `tests`** now. `build.ps1` first (makes `tests\build\DS2Configurator.dll`), then `runreal.ps1` (the game's own
   code, mapped but not started), `runhud.ps1`, `runwin.ps1`, `runui.ps1` (these two need the installed settings file). All passed.
-- **Next:** install with the game closed (back up first), let the player look at first person, their shadow, the character
+- **Next:** let the player look at first person, their shadow, the character
   creator and the equipment screen, then read the `head:` lines in `DLLMods\DS2Configurator.log`.
 - **The larger project** (custom campaigns and the in-game editor), the user's rules and how to work:
   https://github.com/Desgeras2/D3-Loader/blob/dr2otr/level-editor-plan/DX9/DX964%20Modern%20Loader/v2/Samples/ds2_campaigns/HANDOFF.md

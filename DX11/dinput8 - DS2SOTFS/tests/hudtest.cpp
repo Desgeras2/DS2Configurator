@@ -55,6 +55,12 @@ int main(int, char** a) {
     float m[12] = { 1,0,0,50, 0,1,0,60, 0,0,1,0 }; ((void(*)(void*, void*, bool))(b + 0xB6BAB0))(f[4].root, m, false); float k, px, py; Hud::Placed(3, k, px, py);
     for (int r = 0; r < 5; r++) Tick(4); Check(fabsf(got[3] - (50 * k + px)) < 1e-3f && fabsf(got[7] - (60 * k + py)) < 1e-3f && got[0] == 1.5f, "the game moves one itself: ours is added to that");
     f[5].root[0x88] = 0; hudScale = 0.8f; Tick(5); Check(calls == 0, "a hidden one stays hidden"); f[5].root[0x88] = 1; Tick(5); Check(calls == 1 && Right(5) && (gotDirty & 7) == 7, "and is in place when it is shown again");
+    {   // hidden the game's way: its own two functions, on every element
+        auto Hide = [&](U64 fn) { for (int i = 0; i < 9; i++) ((void(*)(void*))(b + fn))(f[i].owner); }; auto All = [&] { for (int i = 0; i < 9; i++) Tick(i); }; bool in, out, twice, one;
+        All(); in = Hud::Shown(); Hide(0x505D30); Sleep(200); All(); out = !Hud::Shown(); Hide(0x505D30); Hide(0x505D20); All(); twice = !Hud::Shown(); Hide(0x505D20); All(); in &= Hud::Shown();
+        Sleep(200); Tick(5); Tick(6); one = !Hud::Shown(); All(); for (int i : { 0, 1, 3, 4 }) f[i].root[0x88] = 0; Sleep(200); All(); one &= !Hud::Shown(); for (int i : { 0, 1, 3, 4 }) f[i].root[0x88] = 1; All(); one &= Hud::Shown();
+        Check(in, "the bars are up: the HUD counts as shown"); Check(out, "hidden by the game's own function: it does not"); Check(twice, "hidden twice and shown once: still hidden"); Check(one, "a boss bar alone is no HUD, and one hidden by itself does not count");
+    }
     // closed and opened again, a loading screen later
     for (int r = 0; r < 40; r++) for (int i = 0; i < 9; i++) { *(void**)(f[i].owner + 8) = nullptr; Tick(i); Make(i); Tick(i); put &= Right(i); }
     Check(put, "closed and opened 40 times: still in place");

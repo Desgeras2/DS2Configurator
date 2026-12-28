@@ -2312,6 +2312,7 @@ static volatile LONG g_aimFrames = 0;
 // (+0x48, 2 is that one): the character creator's, a cutscene's.
 static int  g_viewNow = -1, g_cameraNow = -1;
 static bool g_viewOurs = true;
+static volatile LONG g_aside = 0;                // the level editor has a camera of its own up
 static void ReadView(const unsigned char* ingame, float dt) {
     int view = -1, other = -1, camera = -1; bool ours = true;
     __try {
@@ -2325,9 +2326,9 @@ static void ReadView(const unsigned char* ingame, float dt) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
     static int home = 2; static float walked = 0.0f;
     // Walked about with another number for seconds: then that is the in-game one here.
-    walked = camera >= 0 && camera != home && view >= 0 && view <= 4 && g_actionFree && g_camSpeed > 1.0f ? walked + dt : 0.0f;
+    walked = !g_aside && camera >= 0 && camera != home && view >= 0 && view <= 4 && g_actionFree && g_camSpeed > 1.0f ? walked + dt : 0.0f;
     if (walked > 5.0f) { home = camera; if (Log) Log("view: camera %d is the in-game one", camera); }
-    ours = (view <= 4 && other <= 4) && (camera < 0 || camera == home);
+    ours = (view <= 4 && other <= 4) && (camera < 0 || camera == home) && !g_aside;
     if ((view != g_viewNow || camera != g_cameraNow || ours != g_viewOurs) && Log) Log("view: %d of camera %d - %s", view, camera, ours ? "his eyes" : "seen from outside, head shown");
     g_viewNow = view; g_cameraNow = camera; g_viewOurs = ours;
 }
@@ -4735,7 +4736,7 @@ void SetThirdPerson(float side) { g_side3 = Clamp(side, -1.5f, 1.5f); }
 int GameView() { return g_viewNow; }
 
 bool ShowReticle() {
-    return g_pivotFromBody && g_viewHave && !g_inMenu && !g_aimView && g_natural < 0.5f && GetTickCount64() - g_eyesPlacedMs <= 150;
+    return Hud::Shown() && !g_aside && g_pivotFromBody && g_viewHave && !g_inMenu && !g_aimView && g_natural < 0.5f && GetTickCount64() - g_eyesPlacedMs <= 150;
 }
 
 bool HeadCameraLive() {
@@ -5021,3 +5022,9 @@ void Shutdown() {
 }
 
 } // namespace FirstPerson
+
+// For the campaigns' level editor (DS2Campaigns.dll), which finds it by this name: 1 while its
+// own camera is up, 0 after. The player is then seen from outside, whatever camera that is.
+extern "C" __declspec(dllexport) void DS2Configurator_StandAside(int on) {
+    if (InterlockedExchange(&FirstPerson::g_aside, on != 0) != (on != 0) && FirstPerson::Log) FirstPerson::Log("view: %s", on ? "the level editor's" : "the game's again");
+}

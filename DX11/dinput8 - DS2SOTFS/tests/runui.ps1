@@ -5,6 +5,7 @@ $s=@("$PSScriptRoot\main_test.cpp","$PSScriptRoot\menu_test.cpp","$src\firstpers
 cl /nologo /LD /MP /std:c++17 /O2 /MT /EHsc /DUNICODE /D_UNICODE "/I$src" @s "/Fo$t\obj\\" "/Fe$t\mods\DS2Configurator.dll" user32.lib advapi32.lib /link "/DEF:$src\dinput8.def" "/OUT:$t\mods\DS2Configurator.dll" "/MAP:$t\mod.map" | Select-String 'error'
 cl /nologo /LD /MT "$PSScriptRoot\fakepad.cpp" "/Fo$t\obj\\" "/Fe$t\XINPUT1_3.dll" /link "/DEF:$PSScriptRoot\fakepad.def" "/IMPLIB:$t\pad.lib" | Select-String error
 cl /nologo /std:c++17 /O2 /MT /EHsc "$PSScriptRoot\uitest.cpp" "$t\pad.lib" "/Fo$t\obj\\" "/Fe$t\uitest.exe" | Select-String 'error'
+cl /nologo /LD /MT /O2 "$PSScriptRoot\fakecampaigns.cpp" "/Fo$t\obj\\" "/Fe$t\DS2Campaigns.dll" | Select-String 'error'
 $g='C:\Program Files (x86)\Steam\steamapps\common\Dark Souls II Scholar of the First Sin\Game'
 Get-Content "$g\DLLMods\DS2Configurator.txt" | ? { $_ -notmatch "^HUD |^Keyboard Preset" } | Set-Content "$t\mods\DS2Configurator.txt" -Encoding ascii; Copy-Item "$t\mods\DS2Configurator.txt" "$t\before.txt" -Force
 $log="$t\mods\DS2Configurator.log"; if(Test-Path $log){Clear-Content $log}

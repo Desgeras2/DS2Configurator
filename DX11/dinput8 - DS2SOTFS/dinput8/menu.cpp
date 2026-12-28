@@ -108,7 +108,7 @@ int g_edit = -1, g_editLen = 0; char g_editBuf[16]; char g_typed = 0; bool g_edi
 const DWORD kText = 0xFFFFFFFF, kOff = 0xFF969696;                  // the two text colors it uses
 const float WIN_X = -66.4f, WIN_Y = -66.5f, WIN_W = 908, WIN_H = 552, FULL_H = 597, ROW_X = 51.2f, ROW_H = 28.9f, ROWS_Y = 90;
 const float BOX_X0 = ROW_X + 355.3f, BOX_X1 = ROW_X + 703, BAR_X0 = ROW_X + 356.5f, BAR_X1 = ROW_X + 701.5f, BOX_MID = ROW_X + 529;
-const float TAB_W = 75, TAB_X = 388 - TAB_W * 3;
+const float TAB_W = 75;
 DWORD PM(DWORD c) { const DWORD a = c >> 24; return a == 255 ? c : a << 24 | ((c >> 16 & 255) * a / 255) << 16 | ((c >> 8 & 255) * a / 255) << 8 | (c & 255) * a / 255; }
 DWORD Tint(float a, float light = 1) { const DWORD A = (DWORD)(a * 255 + 0.5f), c = (DWORD)(a * light * 255 + 0.5f); return A << 24 | c << 16 | c << 8 | c; }
 float X(float ax) { return floorf(g_x + (ax - WIN_X) * g_s + 0.5f); }
@@ -194,7 +194,7 @@ int g_cursorFor = 0, g_holdFor = 0;     // frames left after closing
 void AfterClose() {
     if (g_open || (!g_cursorFor && !g_holdFor) || g_blocked) { if (g_blocked && !g_open && g_cursorFor) SetCursor(nullptr); return; }
     if (g_holdFor && !--g_holdFor) Window::HoldInput(false);
-    if (g_cursorFor) { SetCursor(nullptr); if (!--g_cursorFor) pSetOwnCursor(0); }
+    if (g_cursorFor) { SetCursor(nullptr); if (!--g_cursorFor && !pIsInputBlocked()) pSetOwnCursor(0); }        // blocked: the level editor came up from here and has its own
 }
 // The game's input is held until the key or button that closed the menu is up
 // again: let go at once, the game would read that Esc, B or click itself.
@@ -224,8 +224,27 @@ const struct { int* key; const char* name; } kKeys[] = { { &menuKey, "Menu Key" 
     { &hotkey[4], "Hotkey 5 Key" }, { &hotkey[5], "Hotkey 6 Key" }, { &hotkey[6], "Hotkey 7 Key" }, { &hotkey[7], "Hotkey 8 Key" } };
 volatile bool g_taken = false; volatile ULONGLONG g_takenAt = 0;
 
-const char* const kTabs[] = { "Camera", "First Person", "Viewmodel", "HUD", "Hotkeys", "System" };
-const int TABS = 6;
+// ---- custom campaigns ----------------------------------------------------------
+// DS2Campaigns.dll, from D3-Loader, plays them and has the level editor. Its page is
+// here while it is loaded. A campaign goes by its number, Dark Souls II itself is -1.
+#define CAMPAIGNS(X) X(int, Look, ()) X(const char*, Name, (int)) X(int, CanPlay, (int)) X(int, CanEdit, (int)) X(int, Playing, ()) X(int, Chosen, ()) \
+    X(void, Play, (int)) X(int, Edit, (int)) X(int, New, ()) X(int, Editing, ()) X(const char*, Status, ())
+#define X(r, n, a) r (*c##n) a = nullptr;
+CAMPAIGNS(X)
+#undef X
+bool HaveCampaigns() {
+    static HMODULE had = nullptr; static bool ok = false; const HMODULE h = GetModuleHandleA("DS2Campaigns.dll"); if (h == had) return ok;
+    had = h; ok = h != nullptr;
+#define X(r, n, a) c##n = h ? (r (*) a)GetProcAddress(h, "CampaignsMenu_" #n) : nullptr; ok = ok && c##n;
+    CAMPAIGNS(X)
+#undef X
+    if (h) Log("menu: campaigns %s", ok ? "ready" : "found, but not a version this menu knows"); return ok;
+}
+
+enum { CAMPAIGNS_TAB = 5, TABS = 7 };
+const char* const kTabs[TABS] = { "Camera", "First Person", "Viewmodel", "HUD", "Hotkeys", "Campaigns", "System" };
+bool Has(int t) { return t != CAMPAIGNS_TAB || HaveCampaigns(); }
+int Beside(int t, int way) { do t = (t + TABS + way) % TABS; while (!Has(t)); return t; }
 void ShowTab(int t) { g_glow[t].pressed = GetTickCount(); if (t != g_tab) { g_tab = t; g_focus = 0; g_edit = g_drag = -1; } }
 
 // ---- a frame -----------------------------------------------------------------------
@@ -238,7 +257,8 @@ bool Begin() {
     if (g_closing && !pKeyDown(VK_ESCAPE) && !pKeyDown(menuKey) && !(pad.buttons & 0x20C0) && !pMouseDown(0) && !pMouseDown(1) && !pMouseDown(2)) FinishClose();
     AfterClose();
     const bool busy = !g_open && !g_blocked && (pIsInputBlocked() || pIsLoaderUIOpen());
-    if (!busy && !g_capture && (pKeyPressed(menuKey) || sticks)) { SetOpen(!g_open); g_padDriven = sticks; }
+    const bool over = busy && !pIsLoaderUIOpen() && HaveCampaigns() && cEditing();      // the level editor is open and lets the menu come up over it
+    if ((!busy || over) && !g_capture && (pKeyPressed(menuKey) || sticks)) { SetOpen(!g_open); g_padDriven = sticks; }
     static ULONGLONG askedAt = 0;
     if (!busy && !g_open && !g_blocked && !g_closing && gameart::g_ready && gameart::Ok() && Controls::AskNow()) { SetOpen(true); g_ask = true; g_askHere = false; g_focus = 0; askedAt = GetTickCount64(); g_padDriven = hasPad && (pad.buttons || pad.lt || pad.rt); }
     MenuReadsKeys(); g_taken = busy || g_open || g_blocked; g_takenAt = GetTickCount64();
@@ -292,7 +312,7 @@ bool Begin() {
     if (g_layout) { Arrange(W, H); return false; }
     g_lastCount = g_count;
     if (g_lastCount > 0) { if (in.up) g_focus = (g_focus + g_lastCount - 1) % g_lastCount; if (in.down) g_focus = (g_focus + 1) % g_lastCount; }
-    if (!g_ask) { if (in.next) ShowTab((g_tab + 1) % TABS); if (in.prev) ShowTab((g_tab + TABS - 1) % TABS); }
+    if (!g_ask) { if (in.next) ShowTab(Beside(g_tab, 1)); if (in.prev) ShowTab(Beside(g_tab, -1)); }
     g_count = 0; g_help = nullptr; PulseAt((g_ask ? 50 : g_tab) * 100 + g_focus);
 
     // the window
@@ -306,8 +326,9 @@ bool Begin() {
     char title[48]; if (g_ask) strcpy(title, "Keyboard & Mouse Setup"); else snprintf(title, sizeof title, "Configurator: %s", kTabs[g_tab]); Say(g_title, X(31), Y(-20) - pTextHeightFont(g_title) * 0.5f, kText, title);
     if (g_ask) { g_cy = 18; return true; }
     // the pages, in the settings screen's own strip
+    int tabs = 0; for (int t = 0; t < TABS; ++t) tabs += Has(t); const float first = 388 - TAB_W * tabs * 0.5f, last = first + TAB_W * tabs; float next = first;
     for (int t = 0; t < TABS; ++t) {
-        const float a = TAB_X + t * TAB_W;
+        if (!Has(t)) continue; const float a = next; next += TAB_W;
         if (in.click && in.mx >= X(a) && in.mx < X(a + TAB_W) && in.my >= Y(0) && in.my < Y(86)) { ShowTab(t); in.click = false; }
         if (!Put(gameart::kSlot, a - 1, -1.2f)) SayMid(g_font, X(a + 37), Y(43), t == g_tab ? kText : kOff, kTabs[t]);
         else { const gameart::Piece& p = gameart::Mine().p[gameart::kCam + t]; Put(gameart::kCam + t, a + 37.5f - p.w * 0.5f, 42.5f - p.h * 0.5f); }
@@ -316,8 +337,8 @@ bool Begin() {
         const float burst = g_glow[t].pressed ? (GetTickCount() - g_glow[t].pressed) * 0.03f / 6 : 1;
         if (burst < 1) PutGrown(gameart::kSlotGlow, a - 3, -3.9f, 1 + 0.04f * burst, Tint(1 - burst));
     }
-    Put(gameart::kStripEnd, TAB_X - 17, -1.5f, true); Put(gameart::kStripEnd, TAB_X + TAB_W * TABS - 3.5f, -1.5f);
-    if (g_padDriven) { Put(gameart::kBtnLB, TAB_X - 52, 30); Put(gameart::kBtnRB, TAB_X + TAB_W * TABS + 22, 30); }
+    Put(gameart::kStripEnd, first - 17, -1.5f, true); Put(gameart::kStripEnd, last - 3.5f, -1.5f);
+    if (g_padDriven) { Put(gameart::kBtnLB, first - 52, 30); Put(gameart::kBtnRB, last + 22, 30); }
     g_cy = ROWS_Y;
     return true;
 }
@@ -580,14 +601,32 @@ void HotkeysPage() {
         for (int i = 0; i < Controls::HOTKEYS; ++i) { hotkey[i] = '1' + i; hotkeyItem[i] = 0; SettingChanged(kKeys[3 + i].name); SettingChanged(kHotItem[i]); }
 }
 void AskPage() {
-    Info("Right Weapon Attack", "Left Click"); Info("Left Weapon Attack", "Right Click"); Info("Heavy Attack", "Ctrl + Left or Right Click");
-    Info("Two-Hand Weapon", "Left Alt"); Info("Interact", "E"); Info("Use Item", "C"); Info("Jump", "Space"); Info("Roll / Sprint", "Left Shift"); Info("Kick", "F");
-    Info("Switch Right / Left Weapon", "Ctrl + Mouse Wheel Up / Down"); Info("Equipment", "Tab"); Info("Back", "Q or Esc");
+    Info("Right / Left Weapon Attack", "Left Click / Right Click"); Info("Heavy Attack", "Ctrl + Left or Right Click");
+    Info("Two-Hand Weapon", "Left Alt"); Info("Interact / Confirm", "E"); Info("Use Item", "C"); Info("Jump", "Space"); Info("Roll / Sprint", "Left Shift"); Info("Kick", "F");
+    Info("Switch Right / Left Weapon", "Ctrl + Mouse Wheel Up / Down"); Info("Equipment", "Tab"); Info("Back", "Q or Esc"); Info("Mouse Sensitivity", "1 Step Above Lowest");
     g_cy += 8; bool done = false;
-    if (Button("Use These Controls?", "Yes", "Sets the game's own key bindings. You can change them in the game's options.")) { Controls::UseRecommended(); done = true; }
-    if (!done && Button("Keep Your Current Controls?", "Keep", "Changes nothing. You can switch later on the System page.")) { if (keyboardPreset == 0) { keyboardPreset = 2; SettingChanged("Keyboard Preset"); } done = true; }
+    if (Button("Use These Controls?", "Yes", "Sets them now and on every new save and campaign.")) { Controls::UseRecommended(); done = true; }
+    if (!done && keyboardPreset == 1) {
+        if (Button("Use on New Saves", "Turn Off", "Your keys stay as they are now. New saves start with the game's own controls.")) { keyboardPreset = 2; SettingChanged("Keyboard Preset"); done = true; }
+    } else if (!done && Button("Keep Your Current Controls?", "Keep", "Changes nothing. You can switch later on the System page.")) { if (keyboardPreset == 0) { keyboardPreset = 2; SettingChanged("Keyboard Preset"); } done = true; }
     if (!done) return;
     if (g_askHere) { g_ask = false; g_focus = 0; } else SetOpen(false);
+}
+void CampaignsPage() {
+    static int count = 0, pick = -1; static DWORD seen = 0; const DWORD now = GetTickCount();
+    if (!seen || now - seen > 300) { count = cLook(); pick = cChosen(); } seen = now ? now : 1;       // the page was just opened
+    if (pick >= count) pick = -1;
+    const int playing = cPlaying(); const auto name = [](int i) { return i < 0 ? "Dark Souls II" : cName(i); };
+    Info("Now Playing", name(playing));
+    const Row r = Place("Campaign", true, "Choose a campaign, then play or edit it below."); const int way = (r.focused && in.right) - (r.focused && in.left) + r.arrow;
+    if (way) pick = (pick + 1 + count + 1 + way) % (count + 1) - 1;
+    Box(r, true); Middle(r, kText, name(pick)); Glow(r);
+    const bool plays = pick < 0 || cCanPlay(pick), edits = pick >= 0 && cCanEdit(pick); bool leave = false;
+    if (Button("Play Campaign", pick == playing ? "Playing" : plays ? "Play" : "Not Built Yet", !plays ? "Open it in the level editor and choose Playtest first." : pick < 0 ? "Goes back to the normal game and your own save." : "Offline, with a save of its own. Your normal save is not touched.") && plays) cPlay(pick);
+    if (Button("Level Editor", edits ? "Edit" : "Not Available", edits ? "Edits this campaign. While you play it, F2 opens the editor too." : pick < 0 ? "Choose one of your campaigns to edit it." : "This campaign has no map that can be edited.") && edits) leave = cEdit(pick) != 0;
+    if (Button("New Campaign", "Create", "Starts a new campaign in the level editor.")) leave = cNew() != 0;
+    const char* const say = cStatus(); if (*say) Say(g_font, X(ROW_X - 36), Y(g_cy + 24) - g_px * 0.5f, 0xFFFFD080, say);
+    if (leave) SetOpen(false);
 }
 void SystemPage() {
     KeyRow("Toggle First Person", &firstPersonToggleKey, "First Person Key", "Switches between first-person and third-person view.");
@@ -608,6 +647,8 @@ void Reticle() {
 }
 } // namespace
 
+// For the level editor: the menu, or the key that closed it, still has the input.
+extern "C" __declspec(dllexport) int DS2Configurator_MenuOpen() { return g_open || g_blocked; }
 bool MenuTakesKeys() { return g_taken && GetTickCount64() - g_takenAt < 500; }
 
 extern "C" __declspec(dllexport) void LoaderMod_Init(void*) {
@@ -619,7 +660,7 @@ extern "C" __declspec(dllexport) void LoaderMod_OnDrawUI(void) {
     if (!g_ok) return;
     gameart::Pump(pRegisterSprite); Reticle();
     if (!Begin()) return;
-    if (g_ask) AskPage(); else if (g_tab == 0) CameraPage(); else if (g_tab == 1) FirstPersonPage(); else if (g_tab == 2) ViewmodelPage(); else if (g_tab == 3) HudPage(); else if (g_tab == 4) HotkeysPage(); else SystemPage();
+    if (g_ask) AskPage(); else if (g_tab == 0) CameraPage(); else if (g_tab == 1) FirstPersonPage(); else if (g_tab == 2) ViewmodelPage(); else if (g_tab == 3) HudPage(); else if (g_tab == 4) HotkeysPage(); else if (g_tab == CAMPAIGNS_TAB && HaveCampaigns()) CampaignsPage(); else SystemPage();
     End();
 }
 extern "C" __declspec(dllexport) void LoaderMod_Shutdown(void) { if (g_ok && g_blocked) { SetOpen(false); FinishClose(); pSetOwnCursor(0); Window::HoldInput(false); } }

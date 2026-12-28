@@ -19,6 +19,7 @@ void Install(unsigned long long exeBase, void (*log)(const char*, ...));
 void Remove();
 void Poll();                            // from the mod's own thread: the log
 bool InCreator();                       // the character creator is on screen
+bool Shown();                           // the game shows its bars, its equipment or its souls right now
 
 // Where the settings put element `i`: a point p of it goes to p * scale + (x, y).
 void  Placed(int i, float& scale, float& x, float& y);

@@ -9,6 +9,11 @@
 //     control + 0x30   the root of its tree of pictures and texts
 //     root    + 0x50   the root's own matrix, 3 rows of 4 floats, in 1280 x 720
 //     root    + 0x30   what changed; the game's SetMatrix (0xB6BAB0) leaves 7
+//   scene   + 0x18   how many times over it is hidden. The game hides its HUD by
+//                    counting it up on every element and shows it by counting it
+//                    down (0x505D30, 0x505D20), and draws one only while it is 0
+//                    or less (0xAFD9C0, 0xAFD9E0)
+//     root    + 0x88   0: this one alone is hidden
 //   0x505C50  opens the scene of an element
 //   0xB508E0  updates one control: the root hands its matrix down to everything
 //             under it - pictures, masks and texts alike
@@ -64,6 +69,7 @@ void (*g_log)(const char*, ...) = nullptr;
 
 struct Seen { BYTE* owner; U64 table; int element; BYTE* root; float base[12], mine[12]; };
 Seen g_seen[24] = {};                   // only the game's own thread touches these
+volatile LONG64 g_shownMs = 0;          // when one of the three that are always there was last updated and not hidden
 volatile LONG g_found[COUNT + 1] = {}, g_anchor[COUNT + 1] = {}, g_writes = 0, g_updates = 0, g_faults = 0;
 
 typedef U64(*CreateFn)(BYTE*, void*, void*, unsigned, unsigned, int);
@@ -133,6 +139,7 @@ void Move(BYTE* control) {
         if (!s.owner) continue;
         BYTE* const root = RootOf(s, control); if (!root) continue;
         if (s.element == BARS) { Bars(root); return; }
+        if ((s.element == HEALTH || s.element == EQUIPMENT || s.element == SOULS) && *(int*)(*(BYTE**)(s.owner + 8) + 0x18) <= 0 && root[0x88]) g_shownMs = (LONG64)GetTickCount64();
         float* const m = (float*)(root + 0x50);
         if (root != s.root || memcmp(m, s.mine, 48)) { memcpy(s.base, m, 48); s.root = root; g_anchor[s.element] = root[0x31] | 0x100; }
         float k, x, y, to[12]; Placed(s.element, k, x, y);
@@ -191,9 +198,11 @@ bool InCreator() {
     __try { if (*(U64*)c - g_exe == CREATOR_TABLE && *(BYTE**)(c + 8)) return true; } __except (EXCEPTION_EXECUTE_HANDLER) {}
     InterlockedCompareExchangePointer((void* volatile*)&g_creator, nullptr, c); return false;
 }
+bool Shown() { return g_shownMs && GetTickCount64() - (ULONGLONG)g_shownMs <= 150; }
 void Remove() { for (Hooks::Patch& p : g_patch) Hooks::Take(p); }
 
 void Poll() {
+    static bool shown = false; if (g_log && shown != Shown()) { shown = !shown; g_log("hud: %s", shown ? "on screen" : "off screen, and the reticle with it"); }
     static ULONGLONG at = 0; static LONG was[COUNT] = {}, wrote = 0; const ULONGLONG now = GetTickCount64();
     if (!g_log || now - at < 5000) return; at = now;
     for (int i = 0; i < COUNT; i++) if (g_anchor[i] && was[i] != g_anchor[i]) { was[i] = g_anchor[i]; g_log("hud: %s placed (made %ld times, anchor %02lX)", ELEMENTS[i].name, g_found[i], g_anchor[i] & 0xFF); }

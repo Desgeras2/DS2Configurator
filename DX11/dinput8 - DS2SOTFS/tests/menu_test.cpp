@@ -20,3 +20,4 @@ extern "C" __declspec(dllexport) void TestSight(float s) { reticle = s > 0; reti
 extern "C" __declspec(dllexport) void TestScreen(int w, int h) { tW = w; tH = h; }
 extern "C" __declspec(dllexport) void TestAskFor(int on) { Controls::t_ask = on != 0; }
 extern "C" __declspec(dllexport) void TestTab(int t) { g_tab = t; g_focus = 0; }
+extern "C" __declspec(dllexport) int TestAt() { return g_tab; }
