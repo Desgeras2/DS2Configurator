@@ -198,6 +198,11 @@ bool InCreator() {
     __try { if (*(U64*)c - g_exe == CREATOR_TABLE && *(BYTE**)(c + 8)) return true; } __except (EXCEPTION_EXECUTE_HANDLER) {}
     InterlockedCompareExchangePointer((void* volatile*)&g_creator, nullptr, c); return false;
 }
+bool InCreatorsBox() {
+    // The windows are at World + 0x22E0; + 0x304 is how high the one with the input lies: 1 the creator itself, 2 a box or a list over it.
+    if (!InCreator()) return false;
+    __try { const BYTE* const world = *(BYTE**)(g_exe + 0x16148F0); const BYTE* const w = world ? *(BYTE**)(world + 0x22E0) : nullptr; return w && *(int*)(w + 0x304) >= 2; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 bool Shown() { return g_shownMs && GetTickCount64() - (ULONGLONG)g_shownMs <= 150; }
 void Remove() { for (Hooks::Patch& p : g_patch) Hooks::Take(p); }
 

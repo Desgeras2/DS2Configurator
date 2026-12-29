@@ -15,7 +15,7 @@ static HWND TFront() { return (HWND)1; }
 #include "controls.cpp"
 #undef GetAsyncKeyState
 int kickKey = 'C', hotkey[8] = { '1', '2', '3', '4', '5', '6', '7', '8' }, hotkeyItem[8], keyboardPreset = 1, keyboardBefore = 0, keyboardVersion = 1, keyboardSense = 10; bool doubleClickFix = true; static int t_saved = 0; void SettingChanged(const char*) { t_saved++; }
-bool MenuTakesKeys() { return t_menu; } static bool t_creator, t_hud = true; namespace Hud { bool InCreator() { return t_creator; } bool Shown() { return t_hud; } }
+bool MenuTakesKeys() { return t_menu; } static bool t_creator, t_box, t_hud = true; namespace Hud { bool InCreator() { return t_creator; } bool InCreatorsBox() { return t_creator && t_box; } bool Shown() { return t_hud; } }
 using namespace FirstPerson; typedef unsigned long long U64;
 static void SayT(const char* f, ...) { va_list a; va_start(a, f); printf("   log: "); vprintf(f, a); va_end(a); printf("\n"); }
 static int bad = 0; static void Ck(bool ok, const char* w) { printf("  %s  %s\n", ok ? "ok  " : "FAIL", w); if (!ok) bad++; }
@@ -149,6 +149,7 @@ int main(int c, char** v) { setvbuf(stdout, 0, _IONBF, 0); SetUnhandledException
       Ck(*(void**)(E + 0x10B6808) == (void*)&Top, "the Start Menu's update is ours to follow"); keyboardPreset = 1; g_viewNow = 0;
       t_key[VK_ESCAPE] = true; Ck(frame(START) == START, "Esc while playing: the Start Menu, as before"); for (int i = 0; i < 3; i++) { menu(); if (frame(START) != START) Ck(false, "that same press does not go back"); } t_key[VK_ESCAPE] = false; frame(0);
       menu(); t_key[VK_ESCAPE] = true; Ck(frame(START) == BACK, "Esc in the menu: one step back"); t_key[VK_ESCAPE] = false; frame(0); Sleep(200); g_viewNow = 8; t_key[VK_ESCAPE] = true; Ck(frame(START) == BACK, "and in the equipment screen"); g_viewNow = 0; Ck(frame(START) == BACK, "still held when it has closed: it does not open again"); t_key[VK_ESCAPE] = false; frame(0);
+      Sleep(200); t_creator = true; t_key[VK_ESCAPE] = true; Ck(frame(START) == START, "Esc in the character creator: finish, as its help line says"); t_key[VK_ESCAPE] = false; frame(0); t_box = true; t_key[VK_ESCAPE] = true; Ck(frame(START) == BACK, "with a box or a list open there: one step back"); t_box = false; Ck(frame(START) == BACK, "still held when it has closed: it does not ask again"); t_key[VK_ESCAPE] = false; frame(0); t_creator = false; Sleep(200);
       t_key[VK_TAB] = true; U64 f = frame(0); Ck(f == START, "Tab while playing opens the Start Menu"); Sleep(80); f = frame(0); Ck(!f, "with one short press"); menu(); Ck(!opened, "it opens first"); menu(); Ck(opened == 1 && which == 0, "then its first entry, Equipment"); for (int i = 0; i < 5; i++) menu(); Ck(opened == 1, "once"); t_key[VK_TAB] = false; frame(0);
       int presses = 0; bool was = false; t_key[VK_TAB] = true; for (int i = 0; i < 60; i++) { menu(); const bool b_ = (frame(0) & BACK) != 0; if (b_ && !was) { presses++; if (presses == 1) *(void**)(top + 0x60) = nullptr; } was = b_; Sleep(10); if (i == 5) t_key[VK_TAB] = false; } Ck(presses == 2, "Tab again: out of Equipment and out of the menu"); Sleep(320);
       frame(0); t_key[VK_MENU] = t_key[VK_TAB] = true; Ck(!frame(0), "Alt + Tab: nothing"); t_key[VK_MENU] = t_key[VK_TAB] = false; frame(0); g_wantEquipment = 0;

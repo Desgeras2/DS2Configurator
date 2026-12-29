@@ -15,3 +15,13 @@ E int CampaignsMenu_Edit(int i) { T_edit = i; return Opens(); }
 E int T_editing = 0; E int CampaignsMenu_Editing() { return T_editing; }
 E int CampaignsMenu_New() { ++T_new; return Opens(); }
 E const char* CampaignsMenu_Status() { return g_say; }
+// the editor's keys: two groups, and Undo is held with Ctrl
+E int T_keys[3] = { 'W', 0x10, 'Z' }; E int T_first = 0; E int T_fov = 75; E int T_kept = 0; static char g_text[16];
+E int CampaignsMenu_Keys() { return 3; }
+E const char* CampaignsMenu_KeyLabel(int i) { return i == 0 ? "Move Forward" : i == 1 ? "Move Fast (Hold)" : "Undo"; }
+E const char* CampaignsMenu_KeyGroup(int i) { return i < 2 ? "Camera" : "Shortcuts"; }
+E const char* CampaignsMenu_KeyText(int i) { char* p = g_text; if (i == 2) for (const char* c = "Ctrl+"; *c;) *p++ = *c++; if (T_keys[i] == 0x10) { for (const char* c = "Shift"; *c;) *p++ = *c++; } else *p++ = (char)T_keys[i]; *p = 0; return g_text; }
+E int CampaignsMenu_SetKey(int i, int vk) { if (vk == 13 || (i == 2 && vk < 32)) return 0; T_keys[i] = vk; return 1; }
+E void CampaignsMenu_FirstKeys() { T_keys[0] = 'W'; T_keys[1] = 0x10; T_keys[2] = 'Z'; ++T_first; }
+E float CampaignsMenu_Fov() { return (float)T_fov; }
+E void CampaignsMenu_SetFov(float f, int keep) { T_fov = (int)f; T_kept += keep; }

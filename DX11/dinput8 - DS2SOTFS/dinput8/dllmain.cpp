@@ -216,6 +216,7 @@ bool  firstPersonLateFix = true;
 float viewmodelFOV = -1.0f;
 float viewmodelRight = 0.0f, viewmodelUp = 0.0f, viewmodelForward = 0.0f;
 float dualWieldSpacing = 0.58f;                 // between the hands, meters
+float weaponTilt = 40.0f;                       // a weapon at rest points at least this far up, degrees
 float dualWieldAngle = 8.0f;                    // each weapon outward, degrees
 // The HUD: its size, how much of its distance to the screen's edges it keeps, and
 // where each element was dragged to (1280 x 720 units from its usual place).
@@ -303,7 +304,7 @@ static const struct { const char* key; float* number; bool* flag; bool flipped; 
     { "First Person Arm Follow", &firstPersonArmFollow }, { "First Person Look Down Lean", &firstPersonLookDownLean }, { "First Person Wrist Bend", &firstPersonWristBend },
     { "First Person Head Bob", &firstPersonHeadBob }, { "First Person Sway", &firstPersonSway }, { "First Person Smoothing", &firstPersonSmoothing },
     { "First Person Viewmodel FOV", &viewmodelFOV }, { "First Person Hands Right", &viewmodelRight }, { "First Person Hands Up", &viewmodelUp }, { "First Person Hands Forward", &viewmodelForward },
-    { "First Person Dual Wield Spacing", &dualWieldSpacing }, { "First Person Dual Wield Angle", &dualWieldAngle },
+    { "First Person Dual Wield Spacing", &dualWieldSpacing }, { "First Person Dual Wield Angle", &dualWieldAngle }, { "First Person Weapon Tilt", &weaponTilt },
     { "Reticle", nullptr, &reticle }, { "Reticle Size", &reticleSize },
     { "HUD Scale", &hudScale }, { "HUD Edge Margin", &hudMargin },
     { "HUD Health X", &hudX[0] }, { "HUD Health Y", &hudY[0] },
@@ -566,6 +567,7 @@ static void ApplyFirstPerson() {
     SetArms(firstPersonArmRaise, firstPersonArmForward, firstPersonArmFollow, firstPersonLookDownLean);
     SetHands(firstPersonHandDrop, firstPersonWristBend);
     SetDualWield(dualWieldSpacing, dualWieldAngle);
+    SetWeaponTilt(weaponTilt);
     SetViewmodel(viewmodelFOV, viewmodelRight, viewmodelUp, viewmodelForward);
     SetFeel(firstPersonHeadBob, firstPersonSway, firstPersonSmoothing, firstPersonLateFix);
     SetThirdPerson(on ? 0.0f : cameraSide);

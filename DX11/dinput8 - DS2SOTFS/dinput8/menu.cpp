@@ -101,6 +101,7 @@ float g_s = 1, g_x = 0, g_y = 0, g_posX = -1, g_posY = -1, g_grabX = 0, g_grabY 
 LoaderFont g_font = 0, g_title = 0;
 const char* g_help = nullptr;
 int* g_capture = nullptr; const char* g_captureKey = nullptr; bool g_captureArmed = false;
+bool g_keysPage = false; int g_editorKey = 0, g_editorAt = 0;     // the page of the editor's keys; g_capture on g_editorKey waits for a key for its number g_editorAt
 int g_edit = -1, g_editLen = 0; char g_editBuf[16]; char g_typed = 0; bool g_editEnter = false, g_editEsc = false;
 
 // The settings screen's own measures: it is laid out 720 high, its first row's
@@ -210,7 +211,7 @@ void FinishClose() {
 void SetOpen(bool open) {
     if (open == g_open) return;
     if (!open && g_ask && keyboardPreset == 0) { keyboardPreset = 2; SettingChanged("Keyboard Preset"); }      // closed is no
-    g_open = open; g_layout = g_ask = false; g_capture = nullptr; g_drag = g_edit = -1; g_moving = false;
+    g_open = open; g_layout = g_ask = g_keysPage = false; g_capture = nullptr; g_drag = g_edit = -1; g_moving = false;
     if (open) {
         g_closing = false; g_frames = 0; g_focusAt = GetTickCount(); Window::HoldInput(true); g_holdFor = 0;
         if (gameart::Ok()) { pSetOwnCursor(1); g_cursorFor = 10; }
@@ -229,14 +230,20 @@ volatile bool g_taken = false; volatile ULONGLONG g_takenAt = 0;
 // here while it is loaded. A campaign goes by its number, Dark Souls II itself is -1.
 #define CAMPAIGNS(X) X(int, Look, ()) X(const char*, Name, (int)) X(int, CanPlay, (int)) X(int, CanEdit, (int)) X(int, Playing, ()) X(int, Chosen, ()) \
     X(void, Play, (int)) X(int, Edit, (int)) X(int, New, ()) X(int, Editing, ()) X(const char*, Status, ())
+#define EDITOR_KEYS(X) X(int, Keys, ()) X(const char*, KeyLabel, (int)) X(const char*, KeyGroup, (int)) X(const char*, KeyText, (int)) X(int, SetKey, (int, int)) X(void, FirstKeys, ()) X(float, Fov, ()) X(void, SetFov, (float, int))
 #define X(r, n, a) r (*c##n) a = nullptr;
-CAMPAIGNS(X)
+CAMPAIGNS(X) EDITOR_KEYS(X)
 #undef X
+bool g_haveKeys = false;             // an older DS2Campaigns.dll has campaigns, but no keys to change
 bool HaveCampaigns() {
     static HMODULE had = nullptr; static bool ok = false; const HMODULE h = GetModuleHandleA("DS2Campaigns.dll"); if (h == had) return ok;
     had = h; ok = h != nullptr;
 #define X(r, n, a) c##n = h ? (r (*) a)GetProcAddress(h, "CampaignsMenu_" #n) : nullptr; ok = ok && c##n;
     CAMPAIGNS(X)
+#undef X
+    g_haveKeys = ok;
+#define X(r, n, a) c##n = h ? (r (*) a)GetProcAddress(h, "CampaignsMenu_" #n) : nullptr; g_haveKeys = g_haveKeys && c##n;
+    EDITOR_KEYS(X)
 #undef X
     if (h) Log("menu: campaigns %s", ok ? "ready" : "found, but not a version this menu knows"); return ok;
 }
@@ -245,7 +252,7 @@ enum { CAMPAIGNS_TAB = 5, TABS = 7 };
 const char* const kTabs[TABS] = { "Camera", "First Person", "Viewmodel", "HUD", "Hotkeys", "Campaigns", "System" };
 bool Has(int t) { return t != CAMPAIGNS_TAB || HaveCampaigns(); }
 int Beside(int t, int way) { do t = (t + TABS + way) % TABS; while (!Has(t)); return t; }
-void ShowTab(int t) { g_glow[t].pressed = GetTickCount(); if (t != g_tab) { g_tab = t; g_focus = 0; g_edit = g_drag = -1; } }
+void ShowTab(int t) { g_keysPage = false; g_glow[t].pressed = GetTickCount(); if (t != g_tab) { g_tab = t; g_focus = 0; g_edit = g_drag = -1; } }
 
 // ---- a frame -----------------------------------------------------------------------
 void Arrange(float W, float H);
@@ -279,6 +286,7 @@ bool Begin() {
         bool any = false; for (int vk = 8; vk < 255 && !any; ++vk) any = vk != VK_F1 && pKeyDown(vk);
         if (!g_captureArmed) g_captureArmed = !any;
         else if (pKeyPressed(VK_ESCAPE) || (edge & 0x2000)) g_capture = nullptr;
+        else if (g_capture == &g_editorKey) { for (int vk = 8; vk < 160; ++vk) if (vk != VK_LBUTTON && pKeyPressed(vk) && cSetKey(g_editorAt, vk)) { g_capture = nullptr; break; } }     // Shift, Ctrl and Alt too: some of its keys are held
         else for (int vk = 8; vk < 255; ++vk) {
             if (vk == VK_F1 || vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN || !pKeyPressed(vk)) continue;
             for (const auto& k : kKeys) if (k.key != g_capture && *k.key == vk) { *k.key = *g_capture; SettingChanged(k.name); }     // the two trade places
@@ -299,6 +307,7 @@ bool Begin() {
     }
     if (g_ask && !g_askHere && GetTickCount64() - askedAt < 600) in.act = in.back = false;          // it came by itself: a key on its way down is not an answer
     if (in.back && g_ask && g_askHere) { g_ask = in.back = false; g_focus = 0; }
+    if (in.back && g_keysPage) { g_keysPage = in.back = false; g_focus = 5; }
     if (in.back && !g_layout) { SetOpen(false); return false; }
     int mx = 0, my = 0; pGetMouse(&mx, &my); static int wx = 0, wy = 0, px0 = 0, py0 = 0;
     in.moved = g_frames > 0 && (mx != wx || my != wy); wx = mx; wy = my; in.mx = (float)mx; in.my = (float)my;
@@ -323,7 +332,7 @@ bool Begin() {
     if (!Put(gameart::kWindow, WIN_X, WIN_Y)) { Rect(X(-30), Y(-45), X(806), Y(465), 0xF0171514); Rect(X(-3), Y(-34), X(778), Y(-6), 0xFF24465A); }
     Put(gameart::kSideRule, -13.5f, 0); Put(gameart::kSideRule, 770.3f, 0); Put(gameart::kFootRule, -2.5f, 432.9f); Put(gameart::kFootRule, 330.8f, 432.9f);
     Put(gameart::kTitleIcon, -0.6f, -31.6f);
-    char title[48]; if (g_ask) strcpy(title, "Keyboard & Mouse Setup"); else snprintf(title, sizeof title, "Configurator: %s", kTabs[g_tab]); Say(g_title, X(31), Y(-20) - pTextHeightFont(g_title) * 0.5f, kText, title);
+    char title[48]; if (g_ask) strcpy(title, "Keyboard & Mouse Setup"); else if (g_keysPage) strcpy(title, "Configurator: Editor Controls"); else snprintf(title, sizeof title, "Configurator: %s", kTabs[g_tab]); Say(g_title, X(31), Y(-20) - pTextHeightFont(g_title) * 0.5f, kText, title);
     if (g_ask) { g_cy = 18; return true; }
     // the pages, in the settings screen's own strip
     int tabs = 0; for (int t = 0; t < TABS; ++t) tabs += Has(t); const float first = 388 - TAB_W * tabs * 0.5f, last = first + TAB_W * tabs; float next = first;
@@ -449,7 +458,7 @@ void Pointer() {
 void End() {
     if (g_focus >= g_count && g_count) g_focus = g_count - 1;
     Strip(g_capture ? "Press the key to assign. Esc cancels." : g_help);
-    Hint(gameart::kBtnA, "Enter:", "Select"); Hint(gameart::kBtnPad, "Arrow Keys:", "Adjust"); if (!g_padDriven && !g_ask) Hint(0, "Tab:", "Next Page"); Hint(gameart::kBtnB, "Esc:", g_ask && g_askHere ? "Back" : "Close");
+    Hint(gameart::kBtnA, "Enter:", "Select"); Hint(gameart::kBtnPad, "Arrow Keys:", "Adjust"); if (!g_padDriven && !g_ask) Hint(0, "Tab:", "Next Page"); Hint(gameart::kBtnB, "Esc:", (g_ask && g_askHere) || g_keysPage ? "Back" : "Close");
     Pointer();
 }
 
@@ -556,12 +565,13 @@ void ViewmodelPage() {
     Steps("Weapon Sway", { &firstPersonSway, "First Person Sway" }, 100, 0, 400, 10, "%", "Intensity of weapon movement when turning.");
     Steps("Vertical Tracking", { &firstPersonArmFollow, "First Person Arm Follow" }, 100, 0, 100, 5, "%", "How closely the viewmodel follows when looking up and down.");
     Steps("Wrist Rotation Limit", { &firstPersonWristBend, "First Person Wrist Bend" }, 1, 0, 90, 5, "\x7F", "Maximum wrist rotation. Lower values point weapons forward.");
+    Steps("Weapon Tilt", { &weaponTilt, "First Person Weapon Tilt" }, 1, -20, 60, 5, "\x7F", "How far up weapons point while you are not attacking.");
     Steps("Dual-Wield Spacing", { &dualWieldSpacing, "First Person Dual Wield Spacing" }, 100, 30, 90, 2, " cm", "Distance between your hands when dual-wielding.");
     Steps("Dual-Wield Angle", { &dualWieldAngle, "First Person Dual Wield Angle" }, 1, -30, 30, 1, "\x7F", "Angles both weapons inward or outward when dual-wielding.");
     if (Button("Restore Defaults", "Restore", "Restores the default viewmodel settings.")) {
         Set({ &viewmodelFOV, "First Person Viewmodel FOV" }, -1.0f); Set({ &viewmodelRight, "First Person Hands Right" }, 0); Set({ &viewmodelUp, "First Person Hands Up" }, 0); Set({ &viewmodelForward, "First Person Hands Forward" }, 0);
         Set({ &firstPersonSway, "First Person Sway" }, 1.0f); Set({ &firstPersonArmFollow, "First Person Arm Follow" }, 0.8f); Set({ &firstPersonWristBend, "First Person Wrist Bend" }, 25.0f);
-        Set({ &dualWieldSpacing, "First Person Dual Wield Spacing" }, 0.58f); Set({ &dualWieldAngle, "First Person Dual Wield Angle" }, 8.0f);
+        Set({ &dualWieldSpacing, "First Person Dual Wield Spacing" }, 0.58f); Set({ &dualWieldAngle, "First Person Dual Wield Angle" }, 8.0f); Set({ &weaponTilt, "First Person Weapon Tilt" }, 40.0f);
     }
 }
 void HudPage() {
@@ -612,7 +622,23 @@ void AskPage() {
     if (!done) return;
     if (g_askHere) { g_ask = false; g_focus = 0; } else SetOpen(false);
 }
+// The level editor's keys, a group at a time. They are its own: it keeps them, and says what each is called.
+void EditorKeysPage() {
+    static int group = 0; const char* names[8] = {}; int groups = 0; const int n = cKeys();
+    for (int i = 0; i < n; ++i) { bool had = false; for (int k = 0; k < groups; ++k) had |= !strcmp(names[k], cKeyGroup(i)); if (!had && groups < 8) names[groups++] = cKeyGroup(i); }
+    if (!groups) { g_keysPage = false; return; } if (group >= groups) group = 0;
+    const Row r = Place("Show", true, "Left / Right: the other keys of the level editor."); const int way = g_capture ? 0 : (r.focused && in.right) - (r.focused && in.left) + r.arrow;
+    group = (group + groups + way) % groups; Box(r, true); Middle(r, kText, names[group]); Glow(r);
+    for (int i = 0; i < n; ++i) if (!strcmp(cKeyGroup(i), names[group])) {
+        const Row q = Place(cKeyLabel(i), false, "Two that do the same trade keys."); const bool wait = g_capture == &g_editorKey && g_editorAt == i;
+        Box(q, false); Middle(q, kText, wait ? "Press a Key" : cKeyText(i)); Glow(q);
+        if (!g_capture && ((q.clicked && in.mx >= X(BOX_X0)) || (q.focused && in.act))) { ClaimAll(); g_capture = &g_editorKey; g_editorAt = i; g_captureArmed = false; }
+    }
+    if (Button("Restore Defaults", "Restore", "Sets every key of the level editor back.") && !g_capture) cFirstKeys();
+    if (Button("Campaigns", "Back", "Back to the campaigns.") && !g_capture) { g_keysPage = false; g_focus = 5; }
+}
 void CampaignsPage() {
+    if (g_keysPage && g_haveKeys) { EditorKeysPage(); return; }
     static int count = 0, pick = -1; static DWORD seen = 0; const DWORD now = GetTickCount();
     if (!seen || now - seen > 300) { count = cLook(); pick = cChosen(); } seen = now ? now : 1;       // the page was just opened
     if (pick >= count) pick = -1;
@@ -625,6 +651,11 @@ void CampaignsPage() {
     if (Button("Play Campaign", pick == playing ? "Playing" : plays ? "Play" : "Not Built Yet", !plays ? "Open it in the level editor and choose Playtest first." : pick < 0 ? "Goes back to the normal game and your own save." : "Offline, with a save of its own. Your normal save is not touched.") && plays) cPlay(pick);
     if (Button("Level Editor", edits ? "Edit" : "Not Available", edits ? "Edits this campaign. While you play it, F2 opens the editor too." : pick < 0 ? "Choose one of your campaigns to edit it." : "This campaign has no map that can be edited.") && edits) leave = cEdit(pick) != 0;
     if (Button("New Campaign", "Create", "Starts a new campaign in the level editor.")) leave = cNew() != 0;
+    if (g_haveKeys) {
+        static bool moved = false; int fov = (int)(cFov() + 0.5f); if (Slider("Editor Field of View", &fov, 40, 120, 1, " deg", "How wide the level editor's camera sees.")) { cSetFov((float)fov, 0); moved = true; }
+        if (moved && g_drag < 0) { cSetFov((float)fov, 1); moved = false; }
+        if (Button("Editor Controls", "Change", "The level editor's keys.")) { g_keysPage = true; g_focus = 0; }
+    }
     const char* const say = cStatus(); if (*say) Say(g_font, X(ROW_X - 36), Y(g_cy + 24) - g_px * 0.5f, 0xFFFFD080, say);
     if (leave) SetOpen(false);
 }

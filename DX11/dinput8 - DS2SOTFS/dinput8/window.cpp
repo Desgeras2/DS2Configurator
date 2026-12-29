@@ -35,6 +35,7 @@ struct Mode { int w, h, fullW, fullH; BYTE full; };
 typedef void (*FrameFn)(BYTE*);
 FrameFn g_frame = nullptr;
 Hooks::Patch g_patch = {};
+volatile LONG g_hold = 0; void PointerOf(HWND w);
 volatile LONG g_frames = 0, g_fitted = 0, g_faults = 0, g_isW = 0, g_isH = 0;
 bool g_on = false;                      // the frame was taken off
 
@@ -81,6 +82,7 @@ void OnFrame(BYTE* display) {
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { ask = false; InterlockedIncrement(&g_faults); }
     g_frame(display);
+    PointerOf(w);
     if (!ask) return;
     __try {
         memcpy(display + ASKED, &kept, 17);                  // not its padding
@@ -88,6 +90,41 @@ void OnFrame(BYTE* display) {
         g_isW = now->w; g_isH = now->h;
         if (!now->full) { g_on = true; Fit(w, m); }
         InterlockedIncrement(&g_frames);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { InterlockedIncrement(&g_faults); }
+}
+
+// ---- the pointer in play ---------------------------------------------------------
+//
+// Read from 0xAF4473 on: the game keeps a mask of who wants its pointer (input +
+// 0x66C: bit 0 the window's title bar, from the last message about it until the next
+// one about the inside; bit 1 its menus) and what ShowCursor answered last (+ 0x668).
+// It asks for the pointer once while that answer is 0 and puts it away until it is 0
+// again, and with nothing at + 0x684 it moves the pointer to the middle every frame.
+// Windows shows a pointer at 0 too, so once the count is off by one, as after Alt+Tab,
+// the pointer stays, held in the middle. The game's own wish is what is kept to here.
+const U64 GAME = 0x16751F8; const int INPUT_AT = 0x60, WANTED = 0x66C, ANSWER = 0x668, FREE = 0x684, TITLE_BAR = 0x13B;
+int (WINAPI* g_count)(BOOL) = &ShowCursor;
+int g_took = 0; ULONGLONG g_seenAt = 0; volatile LONG g_putAway = 0;
+bool OnScreen() { CURSORINFO c = { sizeof c }; return GetCursorInfo(&c) && (c.flags & CURSOR_SHOWING) && c.hCursor; }
+void GiveBack() { while (g_took > 0) { g_count(TRUE); --g_took; } g_seenAt = 0; }
+// "ours": the game's window is in front and nothing drawn over the game has the mouse.
+void Pointer(BYTE* game, bool ours, bool inside, bool shown, ULONGLONG now) {
+    BYTE* const in = game ? *(BYTE**)(game + INPUT_AT) : nullptr; if (!in) return;
+    DWORD& wanted = *(DWORD*)(in + WANTED);
+    if (!ours || *(DWORD*)(in + FREE) || (wanted & ~1u)) { GiveBack(); return; }
+    if (wanted && inside) { wanted = 0; game[TITLE_BAR] = 0; }       // it has left the title bar without a word
+    if (wanted) { GiveBack(); return; }
+    if (*(DWORD*)(in + ANSWER) || !shown) { g_seenAt = 0; return; }  // the game is still at it, or all is well
+    if (!g_seenAt) g_seenAt = now;
+    if (now - g_seenAt < 250) return;
+    for (int i = 0; i < 16; ++i) { ++g_took; if (g_count(FALSE) < 0) break; }
+    g_seenAt = 0; InterlockedIncrement(&g_putAway);
+}
+void PointerOf(HWND w) {
+    __try {
+        if (!w || GetWindowThreadProcessId(w, nullptr) != GetCurrentThreadId()) return;      // the count is this thread's own
+        RECT r; POINT p; const bool inside = GetCursorPos(&p) && ScreenToClient(w, &p) && GetClientRect(w, &r) && PtInRect(&r, p);
+        Pointer(*(BYTE**)(g_exe + GAME), GetForegroundWindow() == w && !MenuTakesKeys() && !g_hold, inside, OnScreen(), GetTickCount64());
     } __except (EXCEPTION_EXECUTE_HANDLER) { InterlockedIncrement(&g_faults); }
 }
 
@@ -107,7 +144,7 @@ void FixClicks(bool on) {
 // The loader keeps the mouse and keyboard from the game while the menu holds them,
 // but lets a button through that is still down when it lets go. These sit in front
 // of the game's own DirectInput devices: every device of one kind shares one table.
-volatile LONG g_hold = 0, g_held = 0;
+volatile LONG g_held = 0;
 typedef HRESULT(STDMETHODCALLTYPE* StateFn)(void*, DWORD, void*);
 typedef HRESULT(STDMETHODCALLTYPE* DataFn)(void*, DWORD, DIDEVICEOBJECTDATA*, DWORD*, DWORD);
 struct Table { void** at; StateFn state; DataFn data; } g_tables[6] = {}; int g_tableN = 0;
@@ -175,6 +212,7 @@ void Poll() {
     FixClicks(doubleClickFix);
     static LONG fitted = 0, w = 0, h = 0, held = 0, faults = 0; if (!g_log) return;
     if (fitted != g_fitted || w != g_isW || h != g_isH || faults != g_faults) { fitted = g_fitted; w = g_isW; h = g_isH; faults = g_faults; g_log("window: borderless %d x %d, frame taken off %ld times, %ld frames, %ld faults", w, h, fitted, g_frames, faults); }
+    static LONG away = 0; if (away != g_putAway) { away = g_putAway; g_log("mouse: the pointer was still on screen in play and has been put away (%ld times)", away); }
     static ULONGLONG at = 0; if (held != g_held && GetTickCount64() - at > 5000) { at = GetTickCount64(); held = g_held; g_log("mouse: %ld presses and moves kept from the game", held); }
 }
 } // namespace Window

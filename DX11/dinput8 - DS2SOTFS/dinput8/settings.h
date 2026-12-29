@@ -12,7 +12,7 @@ extern bool  reticle; extern float reticleSize;
 extern float firstPersonArmFollow, firstPersonLookDownLean, firstPersonWristBend;
 extern float firstPersonHeadBob, firstPersonSway, firstPersonSmoothing;
 extern float viewmodelFOV, viewmodelRight, viewmodelUp, viewmodelForward;
-extern float dualWieldSpacing, dualWieldAngle;
+extern float dualWieldSpacing, dualWieldAngle, weaponTilt;
 extern float hudScale, hudMargin, hudX[6], hudY[6];     // hud.h names the six
 extern int   firstPersonToggleKey, menuKey;
 extern int   kickKey, hotkey[8], hotkeyItem[8];         // a key each, and the item or spell it selects (0 none)

@@ -132,6 +132,9 @@ void SetViewmodel(float vertical, float right, float up, float ahead);
 // far each weapon is turned to its own side (degrees).
 void SetDualWield(float apart, float degrees);
 
+// At rest a weapon points at least this far over where he looks, degrees.
+void SetWeaponTilt(float degrees);
+
 // Third person: the camera this far to the right, meters, whichever way he faces.
 void SetThirdPerson(float side);
 

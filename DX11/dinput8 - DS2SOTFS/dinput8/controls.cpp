@@ -451,7 +451,7 @@ static void Held(BYTE* pad) {
     BYTE* const player = Player(); DWORD whose = 0; const HWND front = GetForegroundWindow(); if (front) GetWindowThreadProcessId(front, &whose);
     if (!player || whose != GetCurrentProcessId() || MenuTakesKeys()) { esc = steps = 0; tabWas = false; start = back = 0; return; }
     const BYTE* chr = *(BYTE**)(player + 0xB8);
-    const bool menu = now - g_topAt < 150, other = FirstPerson::GameView() == 8 || (chr && chr[0x4CB] == 1);
+    const bool menu = now - g_topAt < 150, other = FirstPerson::GameView() == 8 || (chr && chr[0x4CB] == 1) || Hud::InCreatorsBox();      // in the creator itself Esc finishes, as its own help line says
 
     if (keyboardPreset == 1) {
         if (!Down(VK_ESCAPE)) esc = 0; else if (!esc) { esc = menu || other ? 1 : 2; if (esc == 1) InterlockedIncrement(&g_backs); }

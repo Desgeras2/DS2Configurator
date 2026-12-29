@@ -1,5 +1,9 @@
 # DS2 SOTFS first person - handoff (2026-09-25)
 
+## State, December 29, 2026 (start here)
+Installed: `DS2Configurator.dll` 2C730F16, `Early\DS2ConfiguratorEarly.dll` 714093F5. Tested outside the game; the user has reported nothing on it yet, so its parts (Weapon Tilt, bow, armor out of view, pointer after Alt+Tab) count as **not played**. What it changed is under its build below.
+Next: hear how those look in the game, then "The one open problem" further down. The larger project's handoff is linked below; its rules hold here too.
+
 ## Handoff, December 27, 2026 (read this first)
 **Tested and installed December 27, 2026 (build 8122D0F6, was 4E8B0250), not seen in the game yet:**
 
@@ -12,7 +16,15 @@
   editor: while it is 1 the player is seen from outside, whatever camera is up. `realtest.cpp` covers it.
 - **Build 15A9C3ED (installed December 28, 2026, was D7D85DBA, not played)** adds the page **Campaigns** (`CampaignsPage` in `menu.cpp`): play,
   edit or start a custom campaign. It shows only while `DS2Campaigns.dll` is loaded. When the level editor opens from it, the pointer stays with the editor (`AfterClose`).
-- **Build 9FBD1D5A (installed December 28, 2026, was AE8B0887, not played)**: whoever said yes to Recommended Controls gets them on every new save, profile and campaign by itself; `E` is Confirm too (picking up,
+- **Build 2C730F16 (installed December 29, 2026, was 9FBD1D5A, not played)**, asked for after playing:
+  - **Weapons pointed too low:** slider Viewmodel, **Weapon Tilt** (`weaponTilt`, 40 degrees up from where the arm holds it, -20 to 60). `Raise()` turns the weapon around its grip, two-handed too. Models face -z and blades run along -y; which weapon is in which hand comes from the slots.
+  - **Bow too far left:** `BOW_SIDE` .06, `BOW_REST` .10, drawn straight back along the view; the arrow lies on the line of sight.
+  - **Armor in view while walking:** the body hangs .08 lower and .14 further back (`CLEAR_UNDER`, `CLEAR_BACK`), and is back in place when he looks down. Of 389 armor pieces 83 were in view before and 1 is now, looking level.
+  - **Pointer stuck in the middle after Alt+Tab** (`window.cpp`): it should be gone; tested with `runwin.ps1`, not in the game.
+  - **Esc in the creator's boxes** (`Hud::InCreatorsBox`, `controls.cpp`).
+  - **Campaigns page:** Editor Field of View, and Editor Controls: every key of the level editor (`EditorKeysPage` in `menu.cpp`; the editor keeps them, `CampaignsMenu_SetKey`). With an older `DS2Campaigns.dll` these two rows are not there.
+  - New test `runarm.ps1` (`armtest.cpp`): where weapon, bow, arrow and body are, seen from the eyes.
+- **Build 9FBD1D5A (installed December 28, 2026, was AE8B0887, played)**: whoever said yes to Recommended Controls gets them on every new save, profile and campaign by itself; `E` is Confirm too (picking up,
   messages); mouse sensitivity is one above the lowest (option byte +0x14 = 10). `controls.cpp`, the page that asks in `menu.cpp`, tests in `realtest.cpp`.
 - **Build AE8B0887 (installed December 28, 2026, was ED892220, played)**: the reticle is drawn only while the game shows its HUD, and never over the level editor
   (the user: "reticle should only be visible if other hud elements are visible"). The game counts how many times over each element is hidden (scene + 0x18: 0x505D30 up, 0x505D20 down)
