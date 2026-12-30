@@ -40,6 +40,10 @@ First Person Hands Forward = 0
 Reticle = False
 Reticle Size = 1
 
+# Spells cost MP instead of having castings each. A blue bar under the stamina bar shows it.
+# Amber Herbs and the like restore it, and so does a bonfire. Attunement raises it.
+MP Bar = False
+
 # A weapon in each hand: distance between the hands (meters), and how far each weapon points outward (degrees).
 First Person Dual Wield Spacing = 0.58
 First Person Dual Wield Angle = 8

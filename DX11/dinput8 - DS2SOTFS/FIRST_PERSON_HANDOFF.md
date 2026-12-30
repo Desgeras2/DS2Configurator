@@ -1,5 +1,16 @@
 # DS2 SOTFS first person - handoff (2026-09-25)
 
+## MP bar, December 30, 2026, late (newest)
+
+INSTALLED as `DS2Configurator.dll` D2ACC6DE; the Early DLL is unchanged. NOT PLAYED. All tests pass outside the game (`runmana`, `runhud`, `runui`, `runreal`, `runwin`, `runarm`). Committed and pushed; the user began testing it the same evening. Backup: `Documents\Mod Backups\DS2 2026-12-30 before the MP bar`.
+
+- **The switch:** HUD page, `MP Bar` (settings file `MP Bar`), off by default.
+- **How (`mana.cpp`, its head has every offset):** the game still does the casting. Four of its functions are asked first: a cast begins, the spell leaves the hand, castings left, castings given back. MP are paid when the spell leaves the hand. Herbs give the game's own percentages (35, 50, 70), a bonfire all. Every other thing that restores castings does it too.
+- **Castings follow the MP** (half the MP, half of each spell's castings). They are what the game saves, so MP survive a restart without a file of ours, to within half a casting of the spell with the most. No spell attuned: full after a restart.
+- **How much:** 60 at attunement 1, 110 at 10, 190 at 20, 320 at 40, 420 at 60, 560 at 99, times what rings and hoods give for castings. Costs: `PRICES`, all 106 spells. `runmana.ps1 -Spells <list>` checks them against castings read from the player's own files; that list stays out of git. A hex that also takes souls still does.
+- **The bar (`ManaBar` in `menu.cpp`):** the stamina bar's own pieces from `FE_HPgage_01`, the places and masks of the game's layout, the green part turned blue as it is read. Length, yellow part and its wait go by the game's own numbers for stamina. It goes with HUD Scale, Edge Margin and the layout of Health & Stamina. Status effects and the two small icons move one bar lower.
+- **Not known:** how it looks over the real HUD in motion (its slide in and out goes by a clock beside the game's), and whether every spell pays once: one cast that leaves the hand several times would pay each time, as it would have used a casting each time. The log (`mana:` lines) shows each payment.
+- The number by the spell icon is how many casts the MP allow (at most 99). The attunement menu still shows castings.
 ## State, December 29, 2026 (start here)
 Installed: `DS2Configurator.dll` 02714868 (was 2C730F16), `Early\DS2ConfiguratorEarly.dll` 714093F5. Tested outside the game; the user has reported nothing on it yet, so its parts (Weapon Tilt, bow, armor out of view, pointer after Alt+Tab) count as **not played**. What it changed is under its build below.
 Next: hear how those look in the game, then "The one open problem" further down. The larger project's handoff is linked below; its rules hold here too.

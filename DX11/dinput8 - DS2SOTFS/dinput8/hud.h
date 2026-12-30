@@ -21,9 +21,14 @@ void Poll();                            // from the mod's own thread: the log
 bool InCreator();                       // the character creator is on screen
 bool InCreatorsBox();                   // and has a box or a list over it, which Esc goes back from
 bool Shown();                           // the game shows its bars, its equipment or its souls right now
+bool BarsShown();                       // health and stamina
+void OnBars(void (*with)(float));       // called on the game's thread with every update of those two, and the time since the last
+const float MANA_BAR = 13.65f;          // the MP bar is as high as the stamina bar and right under it; what the game has there moves down by this
 
 // Where the settings put element `i`: a point p of it goes to p * scale + (x, y).
 void  Placed(int i, float& scale, float& x, float& y);
 // Its box on a W x H screen in pixels, and how many pixels one unit is there.
 void  Box(int i, float W, float H, float box[4], float& ux, float& uy);
+// The same for one spot: x, y of the element as it is laid out, made pixels.
+void  Spot(int i, float W, float H, float x, float y, float& px, float& py);
 }

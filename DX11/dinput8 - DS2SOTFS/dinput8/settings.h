@@ -9,6 +9,7 @@ extern bool  disableAutoRotation, cutsceneLetterboxing, enableLog, firstPersonPr
 extern bool  firstPersonView, firstPersonActive;
 extern bool  borderlessWindow, doubleClickFix;
 extern bool  reticle; extern float reticleSize;
+extern bool  spellMana;                                // spells cost MP, not castings (mana.h)
 extern float firstPersonArmFollow, firstPersonLookDownLean, firstPersonWristBend;
 extern float firstPersonHeadBob, firstPersonSway, firstPersonSmoothing;
 extern float viewmodelFOV, viewmodelRight, viewmodelUp, viewmodelForward;

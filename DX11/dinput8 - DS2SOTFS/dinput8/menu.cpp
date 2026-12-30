@@ -19,6 +19,7 @@
 #include "firstperson.h"
 #include "gameart.h"
 #include "hud.h"
+#include "mana.h"
 #include "settings.h"
 #include "window.h"
 
@@ -578,6 +579,7 @@ void HudPage() {
     Steps("HUD Scale", { &hudScale, "HUD Scale" }, 100, 50, 200, 5, "%", "Size of the HUD.");
     Steps("Edge Margin", { &hudMargin, "HUD Edge Margin" }, 100, 0, 200, 5, "%", "Distance between the HUD and the edges of the screen.");
     if (Button("HUD Layout", "Edit", "Move each HUD element anywhere on screen.")) g_layout = true;
+    if (Toggle("MP Bar", &spellMana, "Spells cost MP instead of having castings. Herbs and bonfires restore it, attunement raises it.")) SettingChanged("MP Bar");
     if (Button("Restore Defaults", "Restore", "Restores the original HUD size and layout.")) {
         Set({ &hudScale, "HUD Scale" }, 1.0f); Set({ &hudMargin, "HUD Edge Margin" }, 1.0f);
         for (int i = 0; i < Hud::COUNT; ++i) { Set({ &hudX[i], kHudKeys[i].x }, 0); Set({ &hudY[i], kHudKeys[i].y }, 0); }
@@ -676,6 +678,38 @@ void Reticle() {
     const float s = floorf(44 * H / 720 * max(0.25f, min(4.0f, reticleSize)) * 0.5f + 0.5f), x = floorf(W * 0.5f), y = floorf(H * 0.5f);
     Art(gameart::kSight, x - s, y - s, x + s, y + s, Tint(0.9f));
 }
+// The MP bar: the stamina bar of l01_01_hp.flo once more, one bar further down, with
+// its own pieces, places and masks. u, v are places on the bars' sheet, x and y the
+// ones of the 1280 x 720 the game lays its HUD out on; what is outside x0..x1 is cut off.
+struct BarPen {
+    float W, H, dx, fade; LoaderSprite s;
+    void Piece(float u0, float v0, float u1, float v1, float ax, float ay, float bx, float by, float x0 = -1e6f, float x1 = 1e6f, float a = 1) const {
+        const float l = max(ax, x0), r = min(bx, x1); if (r <= l) return;
+        const float ul = u0 + (u1 - u0) * (l - ax) / (bx - ax), ur = u0 + (u1 - u0) * (r - ax) / (bx - ax); float px, py, qx, qy;
+        Hud::Spot(Hud::HEALTH, W, H, l + dx, ay + Hud::MANA_BAR, px, py); Hud::Spot(Hud::HEALTH, W, H, r + dx, by + Hud::MANA_BAR, qx, qy);
+        pDrawSpriteUV(px, py, qx, qy, ul / 256, v0 / 128, ur / 256, v1 / 128, s, Tint(a * fade));
+    }
+};
+void ManaBar() {
+    // It comes and goes with the game's: in from the left over 4 steps, out over 4 (30 a second).
+    static ULONGLONG since = 0; static bool was = false; const bool on = spellMana && Hud::BarsShown(); const ULONGLONG now = GetTickCount64();
+    if (on != was) { was = on; since = now; }
+    const float step = min(4.0f, (now - since) * 0.03f); if (!spellMana || (!on && step >= 4)) return;
+    float length, filled, lost; if (!Mana::Bar(length, filled, lost) || !gameart::g_ready || !gameart::Ok()) return;
+    BarPen d; d.s = gameart::Get(gameart::kBars, pRegisterSprite); if (!d.s || !Screen(d.W, d.H)) return;
+    static const float IN_X[5] = { -51, -24.75f, -6, 5.25f, 9 }, IN_A[5] = { 0, .44f, .753f, .941f, 1 }, OUT_X[5] = { 9, -6, -21, -36, -51 }, OUT_A[5] = { 1, .753f, .502f, .251f, 0 };
+    const int i = min(3, (int)step); const float f = step - i; const float *x = on ? IN_X : OUT_X, *a = on ? IN_A : OUT_A;
+    d.dx = x[i] + (x[i + 1] - x[i]) * f; d.fade = a[i] + (a[i + 1] - a[i]) * f;
+    // the frame: two stretches and the end, moved along behind a mask by how long the bar is
+    float t = 1 - length; const float at = 245.3f - 980.8f * t - 2.35f, m0 = 182 - 2.35f, m1 = 1167 - 2.35f;
+    d.Piece(140.69f, 44.3f, 220.15f, 57.95f, at - 494.7f, 87.55f, at + 183.1f, 101.2f, m0, m1); d.Piece(140.69f, 44.3f, 220.15f, 57.95f, at + 183.1f, 87.55f, at + 860.8f, 101.2f, m0, m1); d.Piece(190.85f, 44.5f, 256, 58.15f, at + 860.8f, 87.55f, at + 926, 101.2f, m0, m1);
+    // what is empty, what was just lost, what is left
+    const float c = -0.6f, e = 167.6f - 721.4f * t + c; d.Piece(233, 61.58f, 250.95f, 72.63f, 180 + c, 90.5f, 1161 + c, 96.9f, e, e + (31.11f - 8.1f * t) * 32, 218 / 255.0f);
+    t = 1 - lost; const float y = 181.65f - 735.45f * t + c; if (lost > filled) d.Piece(116.01f, 92.1f, 128.01f, 104.8f, 182.6f + c, 87.5f, 1158.5f + c, 100.2f, y, y + (30.67f - 7.66f * t) * 32);
+    t = 1 - filled; const float b = 178.55f - 732.35f * t + c; if (filled > 0) d.Piece(36.45f, 109.1f, 92.45f, 121.1f, 182.9f + c, 87.5f, 1164.6f + c, 99.5f, b, b + (30.81f - 7.8f * t) * 32);
+    const float o = 1139.2f - 980 * (1 - length) + 2.25f; d.Piece(141.25f, 91, 177.5f, 108.4f, o, 86.05f, o + 36.25f, 103.45f);
+    d.Piece(0, 106, 25.85f, 128, 174.2f, 83.2f, 200.05f, 105.2f);       // the arm that holds the stamina bar, once more
+}
 } // namespace
 
 // For the level editor: the menu, or the key that closed it, still has the input.
@@ -689,7 +723,7 @@ extern "C" __declspec(dllexport) void LoaderMod_Init(void*) {
 }
 extern "C" __declspec(dllexport) void LoaderMod_OnDrawUI(void) {
     if (!g_ok) return;
-    gameart::Pump(pRegisterSprite); Reticle();
+    gameart::Pump(pRegisterSprite); ManaBar(); Reticle();
     if (!Begin()) return;
     if (g_ask) AskPage(); else if (g_tab == 0) CameraPage(); else if (g_tab == 1) FirstPersonPage(); else if (g_tab == 2) ViewmodelPage(); else if (g_tab == 3) HudPage(); else if (g_tab == 4) HotkeysPage(); else if (g_tab == CAMPAIGNS_TAB && HaveCampaigns()) CampaignsPage(); else SystemPage();
     End();

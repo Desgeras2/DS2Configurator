@@ -7,7 +7,7 @@
 #include <cmath>
 #include "hud.h"
 #include "settings.h"
-bool cutsceneLetterboxing = true; float hudScale = 1, hudMargin = 1, hudX[6], hudY[6];
+bool cutsceneLetterboxing = true, spellMana = false; float hudScale = 1, hudMargin = 1, hudX[6], hudY[6];
 typedef unsigned long long U64;
 static void Say(const char* f, ...) { va_list a; va_start(a, f); printf("  log: "); vprintf(f, a); va_end(a); printf("\n"); }
 static int fails = 0; static void Check(bool ok, const char* w) { printf("  %s  %s\n", ok ? "ok  " : "FAIL", w); if (!ok) fails++; }
@@ -66,6 +66,12 @@ int main(int, char** a) {
     Check(put, "closed and opened 40 times: still in place");
     hudScale = NAN; hudMargin = 1; hudX[2] = hudY[3] = 0; for (int i = 0; i < 9; i++) { Tick(i); same &= got[0] == 1 && fabsf(got[3] - T[i].x) < 1e-3f; } hudScale = 1; for (int i = 0; i < 9; i++) { Tick(i); same &= got[0] == 1 && got[3] == T[i].x && got[7] == T[i].y; }
     Check(same, "back at the defaults it is exactly the game's again");
+    {   // the MP bar: what is under the bars makes room, nothing else moves, and back
+        static int turns = 0; static float time = 0; Hud::OnBars([](float dt) { ++turns; time = dt; }); bool room = true, back = true; hudScale = 1.2f; spellMana = true;
+        for (int r = 0; r < 50; r++) for (int i = 0; i < 9; i++) { Tick(i); float k = 1, x = 0, y = 0; const float down = i == 1 || i == 2 ? Hud::MANA_BAR * 1.2f : 0; if (T[i].e >= 0) { spellMana = false; Hud::Placed(T[i].e, k, x, y); spellMana = true; } room &= fabsf(got[3] - (T[i].x * k + x)) < 2e-3f && fabsf(got[7] - (T[i].y * k + y + down)) < 2e-3f; }
+        Check(room, "with an MP bar: the effects and the icon under the bars are one bar lower, nothing else moved"); Check(turns == 50 && fabsf(time - .016f) < 1e-6f, "it is told of every update of the bars, once"); Check(Hud::BarsShown(), "and they count as shown");
+        for (int i : { 1, 3, 4 }) Tick(i); f[0].root[0x88] = 0; Sleep(150); for (int i = 0; i < 9; i++) Tick(i); Check(!Hud::BarsShown(), "the bars hidden: not, whatever else is up"); f[0].root[0x88] = 1; Hud::OnBars(nullptr);
+        hudScale = 1; spellMana = false; for (int i = 0; i < 9; i++) { Tick(i); back &= got[0] == 1 && got[3] == T[i].x && got[7] == T[i].y; } Check(back, "switched off: exactly the game's again"); }
     {   // the bars of a cutscene: the real picture table, its update stood in for
         static Fake z; static BYTE text[0x60], rec1[8] = { 7 }, rec2[8] = { 9 }; void** pt = (void**)(b + 0x11DE318); void* tab2[1]; (void)tab2; DWORD old; VirtualProtect(pt, 0x300, PAGE_READWRITE, &old); const void* realUpdate = pt[0x168 / 8]; pt[0x168 / 8] = (void*)&Child;
         memset(&z, 0, sizeof z); ((void*(*)(void*))(b + 0xB6B730))(z.root); BYTE rec[40] = {}; ((void(*)(void*, void*))(b + 0xB6BAE0))(z.root, rec); z.root[0x88] = 1; z.root[0x31] = 0x11;

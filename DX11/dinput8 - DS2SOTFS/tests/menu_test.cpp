@@ -15,7 +15,14 @@ namespace Controls { static bool t_ask = false; static bool TestAsk() { return t
 static int TestChoices(Choice* o, int) { const struct { int id; bool s; const char* n; } l[] = { { 31010000, true, "Soul Arrow" }, { 31080000, true, "Homing Crystal Soulmass" }, { 60155000, false, "Estus Flask" }, { 60010000, false, "Lifegem" } }; for (int i = 0; i < 4; i++) { o[i].id = l[i].id; o[i].spell = l[i].s; strcpy_s(o[i].name, l[i].n); } return 4; } }
 #define AskNow TestAsk
 #define Choices TestChoices
+#include "hud.h"
+#include "mana.h"
+namespace Hud { static bool t_bars = false; static bool TestBars() { return t_bars; } }
+namespace Mana { static float t_bar[3]; static bool TestBar(float& l, float& f, float& y) { l = t_bar[0]; f = t_bar[1]; y = t_bar[2]; return true; } }
+#define BarsShown TestBars
+#define Bar TestBar
 #include "menu.cpp"
+extern "C" __declspec(dllexport) void TestMana(int on, float l, float f, float y) { spellMana = on != 0; Hud::t_bars = on > 1; Mana::t_bar[0] = l; Mana::t_bar[1] = l * f; Mana::t_bar[2] = l * y; }
 extern "C" __declspec(dllexport) void TestSight(float s) { reticle = s > 0; reticleSize = s; }
 extern "C" __declspec(dllexport) void TestScreen(int w, int h) { tW = w; tH = h; }
 extern "C" __declspec(dllexport) void TestAskFor(int on) { Controls::t_ask = on != 0; }

@@ -1,6 +1,6 @@
 . "$PSScriptRoot\env.ps1"
 $o="$PSScriptRoot\build"; New-Item -ItemType Directory -Force $o,"$o\early" | Out-Null
-$srcs=@('dllmain','firstperson','guarded','menu','hud','window','controls') | % { "$src\$_.cpp" }; $srcs += 'inflate','dcx','bnd','aes','ds2archive' | % { "$src\files\$_.cpp" }
+$srcs=@('dllmain','firstperson','guarded','menu','hud','window','controls','mana') | % { "$src\$_.cpp" }; $srcs += 'inflate','dcx','bnd','aes','ds2archive' | % { "$src\files\$_.cpp" }
 $out = cl /nologo /c /std:c++17 /W3 /O2 /Oi /GL /Gy /MT /EHsc /MP /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /D_WINDOWS /D_USRDLL /DUNICODE /D_UNICODE "/I$src" "/Fo$o\\" @srcs
 $out | Select-String 'error|warning' | Select-Object -First 30
 if ($LASTEXITCODE) { 'COMPILE FAILED'; exit 1 }

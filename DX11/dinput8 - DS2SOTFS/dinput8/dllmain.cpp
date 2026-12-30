@@ -4,6 +4,7 @@
 #include "settings.h"
 #include "window.h"
 #include "controls.h"
+#include "mana.h"
 DWORD64 AOBScan(DWORD64,DWORD64,const BYTE*,const BYTE*,size_t);
 DWORD64 ResolveRIP(DWORD64,int,int);
 bool IsValidPointer(void*,size_t);
@@ -124,6 +125,7 @@ bool  borderlessWindow = false;
 bool  doubleClickFix   = false;
 bool  reticle          = false;
 float reticleSize      = 1.0f;
+bool  spellMana        = false;
 float followRate      = 0.150f;
 bool disableAutoRotation = false;
 bool cutsceneLetterboxing = true;
@@ -305,7 +307,7 @@ static const struct { const char* key; float* number; bool* flag; bool flipped; 
     { "First Person Head Bob", &firstPersonHeadBob }, { "First Person Sway", &firstPersonSway }, { "First Person Smoothing", &firstPersonSmoothing },
     { "First Person Viewmodel FOV", &viewmodelFOV }, { "First Person Hands Right", &viewmodelRight }, { "First Person Hands Up", &viewmodelUp }, { "First Person Hands Forward", &viewmodelForward },
     { "First Person Dual Wield Spacing", &dualWieldSpacing }, { "First Person Dual Wield Angle", &dualWieldAngle }, { "First Person Weapon Tilt", &weaponTilt },
-    { "Reticle", nullptr, &reticle }, { "Reticle Size", &reticleSize },
+    { "Reticle", nullptr, &reticle }, { "Reticle Size", &reticleSize }, { "MP Bar", nullptr, &spellMana },
     { "HUD Scale", &hudScale }, { "HUD Edge Margin", &hudMargin },
     { "HUD Health X", &hudX[0] }, { "HUD Health Y", &hudY[0] },
     { "HUD Status Effects X", &hudX[1] }, { "HUD Status Effects Y", &hudY[1] },
@@ -592,6 +594,7 @@ DWORD WINAPI MonitorThreadProc(LPVOID lpParam) {
     FirstPerson::Init(baseAddress, &Log);
     Window::Install(baseAddress, &Log);
     Controls::Install(baseAddress, &Log);
+    Mana::Install(baseAddress, &Log);
     firstPersonActive = firstPersonView;
     ApplyFirstPerson();
     while (threadRunning) {
@@ -630,6 +633,7 @@ DWORD WINAPI MonitorThreadProc(LPVOID lpParam) {
         Hud::Poll();
         Window::Poll();
         Controls::Poll();
+        Mana::Poll();
         Sleep(50);
     }
     return 0;
@@ -669,6 +673,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         // function pointers in the game's vtable after this DLL unloads is a
         // call into freed memory the next time the player turns.
         FirstPerson::Shutdown();
+        Mana::Remove();                 // before the HUD: it is called from there
         Hud::Remove();
         Window::Remove(); Controls::Remove();
         break;

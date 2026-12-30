@@ -14,6 +14,7 @@
 //                                    cursor        the pointer
 //                /menu/01.febnd.dcx  10_bloodymail the bow's sight: a ring, and one
 //                                    stroke the game draws on all four diagonals
+//                                    FE_HPgage_01  the bars of health and stamina
 //
 // What goes where is the game's own settings screen, l42_01_OptionSetting.flo in
 // /menu/42.febnd.dcx: menu.cpp draws the same pieces at the same places.
@@ -94,7 +95,7 @@ inline void Texel(const Sheet& s, int x, int y, BYTE* o) {                  // r
 // ---- pictures ----------------------------------------------------------------
 enum Id { kWindow, kSideRule, kFootRule, kPlate, kPlateMid, kBoxLine, kBoxSide, kArrow, kArrowGlow, kTrack, kFill, kGlow,
           kSlot, kSlotGlow, kStripEnd, kHelp, kHelpMid, kTitleIcon, kPointer, kCam, kBody, kHand, kHud, kBag, kQuill, kKeys,
-          kBtnA, kBtnB, kBtnLB, kBtnRB, kBtnPad, kSight, kCount };
+          kBtnA, kBtnB, kBtnLB, kBtnRB, kBtnPad, kSight, kBars, kCount };
 struct Piece { int w = 0, h = 0; std::vector<BYTE> px; LoaderSprite sprite = 0; bool made = false; };
 
 // ---- letters -----------------------------------------------------------------
@@ -135,6 +136,16 @@ inline void Sight(Piece& p, const Sheet& s, int size) {
             for (int i = 0; i < 4; ++i) sum[i] += best[i];
         }
         for (int i = 0; i < 4; ++i) p.px[((size_t)y * size + x) * 4 + i] = (BYTE)(sum[i] / 64 + 0.5f);
+    }
+}
+
+// The sheet of the health and stamina bars, for the MP bar: the same picture, its
+// green part made blue. The gray in a color stays, what is over the gray turns.
+inline void Bars(Piece& p, const Sheet& s) {
+    Cut(p, s, 0, 0, s.w, s.h);
+    for (int y = 106; y < 124; ++y) for (int x = 34; x < 96; ++x) {
+        BYTE* const o = &p.px[((size_t)y * p.w + x) * 4]; const float lo = min(o[0], min(o[1], o[2])), over = max(o[0], max(o[1], o[2])) - lo, most = o[3];
+        o[0] = (BYTE)min(most, lo * 0.8f + over * 0.15f); o[1] = (BYTE)min(most, lo * 0.95f + over * 0.62f); o[2] = (BYTE)min(most, lo * 1.05f + over * 1.75f);
     }
 }
 
@@ -190,6 +201,7 @@ inline void ReadInto(Set& r) {
         sheet("/menu/40.febnd.dcx", "In-game_01", menu) && sheet("/menu/99.febnd.dcx", "waku_02", plates) &&
         sheet("/menu/99.febnd.dcx", "waku_03", strip) && sheet("/menu/99.febnd.dcx", "message-sign", signs) && sheet("/menu/99.febnd.dcx", "cursor", pointer);
     Sheet sight; const bool haveSight = ok && sheet("/menu/01.febnd.dcx", "10_bloodymail", sight) && sight.w == 512 && sight.h == 128;
+    Sheet bars; const bool haveBars = ok && sheet("/menu/01.febnd.dcx", "FE_HPgage_01", bars) && bars.w == 256 && bars.h == 128;
     // A few places that must be solid, or clear, where they were measured.
     auto a = [](const Sheet& s, int x, int y) { BYTE c[4]; Texel(s, x, y, c); return (int)c[3]; };
     const Sheet& btn = r.small_.sheet[0];
@@ -216,6 +228,7 @@ inline void ReadInto(Set& r) {
     }
     Cut(p[kBtnA], btn, 84, 0, 110, 26); Cut(p[kBtnB], btn, 56, 0, 82, 26); Cut(p[kBtnRB], btn, 168, 0, 198, 26); Cut(p[kBtnLB], btn, 228, 0, 258, 26); Cut(p[kBtnPad], btn, 112, 0, 138, 26);
     if (haveSight) Sight(p[kSight], sight, 72); else Log("menu: the bow's sight was not found - no reticle");
+    if (haveBars) Bars(p[kBars], bars); else Log("menu: the picture of the bars was not found - no MP bar");
     r.ok = true;
 }
 inline volatile LONG g_ready = 0;

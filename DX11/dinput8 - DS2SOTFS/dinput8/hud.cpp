@@ -70,6 +70,8 @@ void (*g_log)(const char*, ...) = nullptr;
 struct Seen { BYTE* owner; U64 table; int element; BYTE* root; float base[12], mine[12]; };
 Seen g_seen[24] = {};                   // only the game's own thread touches these
 volatile LONG64 g_shownMs = 0;          // when one of the three that are always there was last updated and not hidden
+volatile LONG64 g_barsMs = 0;           // and the bars
+void (*volatile g_with)(float) = nullptr;
 volatile LONG g_found[COUNT + 1] = {}, g_anchor[COUNT + 1] = {}, g_writes = 0, g_updates = 0, g_faults = 0;
 
 typedef U64(*CreateFn)(BYTE*, void*, void*, unsigned, unsigned, int);
@@ -134,15 +136,17 @@ void Bars(BYTE* root) {
     }
 }
 
-void Move(BYTE* control) {
+const U64 HEALTH_TABLE = 0x10FAB70;
+void Move(BYTE* control, float dt) {
     for (Seen& s : g_seen) {
         if (!s.owner) continue;
         BYTE* const root = RootOf(s, control); if (!root) continue;
         if (s.element == BARS) { Bars(root); return; }
         if ((s.element == HEALTH || s.element == EQUIPMENT || s.element == SOULS) && *(int*)(*(BYTE**)(s.owner + 8) + 0x18) <= 0 && root[0x88]) g_shownMs = (LONG64)GetTickCount64();
+        if (s.table == HEALTH_TABLE) { if (*(int*)(*(BYTE**)(s.owner + 8) + 0x18) <= 0 && root[0x88]) g_barsMs = (LONG64)GetTickCount64(); if (auto* const with = g_with) with(dt); }
         float* const m = (float*)(root + 0x50);
         if (root != s.root || memcmp(m, s.mine, 48)) { memcpy(s.base, m, 48); s.root = root; g_anchor[s.element] = root[0x31] | 0x100; }
-        float k, x, y, to[12]; Placed(s.element, k, x, y);
+        float k, x, y, to[12]; Placed(s.element, k, x, y); if (spellMana && s.element == HEALTH && s.table != HEALTH_TABLE) y += MANA_BAR * k;
         for (int i = 0; i < 4; i++) { to[i] = s.base[i] * k; to[4 + i] = s.base[4 + i] * k; to[8 + i] = s.base[8 + i]; }
         to[3] += x; to[7] += y;
         if (memcmp(to, m, 48)) { memcpy(m, to, 48); root[0x30] |= 7; InterlockedIncrement(&g_writes); }
@@ -156,7 +160,7 @@ U64 OnCreate(BYTE* owner, void* a, void* b, unsigned id, unsigned anchor, int or
     return g_create(owner, a, b, id, anchor, order);
 }
 void OnUpdate(BYTE* control, float dt) {
-    __try { Move(control); } __except (EXCEPTION_EXECUTE_HANDLER) { InterlockedIncrement(&g_faults); }
+    __try { Move(control, dt); } __except (EXCEPTION_EXECUTE_HANDLER) { InterlockedIncrement(&g_faults); }
     g_update(control, dt);
 }
 
@@ -171,15 +175,21 @@ void Placed(int i, float& k, float& x, float& y) {
     // the point keeps its distance to its edges, times the margin; the rest grows from there
     const float px = e.ex < 0 ? e.px * m : e.ex > 0 ? 1280 - (1280 - e.px) * m : e.px, py = e.ey < 0 ? e.py * m : e.ey > 0 ? 720 - (720 - e.py) * m : e.py;
     x = px - e.px * k + Sane(hudX[i], -1280, 1280, 0); y = py - e.py * k + Sane(hudY[i], -720, 720, 0);
+    if (i == EFFECTS && spellMana) y += MANA_BAR * k;
 }
 
-void Box(int i, float W, float H, float b[4], float& ux, float& uy) {
+static void Fit(int i, float W, float H, float& ox, float& oy, float& ux, float& uy) {
     const Element& e = ELEMENTS[i]; const int a = g_anchor[i] ? g_anchor[i] & 0xFF : e.anchor;
-    const float s = min(W / 1280, H / 720); float ox = 0, oy = 0, k, x, y;
+    const float s = min(W / 1280, H / 720); ox = oy = 0;
     ux = a & 8 ? 1 : a & 7 ? s : W / 1280; uy = a & 0x80 ? 1 : a & 0x70 ? s : H / 720;
     if (!(a & 1)) ox = a & 2 ? W - 1280 * s : a & 4 ? (W - 1280 * s) / 2 : 0;
     if (!(a & 0x10)) oy = a & 0x20 ? H - 720 * s : a & 0x40 ? (H - 720 * s) / 2 : 0;
-    Placed(i, k, x, y);
+}
+void Spot(int i, float W, float H, float x, float y, float& px, float& py) {
+    float ox, oy, ux, uy, k, dx, dy; Fit(i, W, H, ox, oy, ux, uy); Placed(i, k, dx, dy); px = ox + (x * k + dx) * ux; py = oy + (y * k + dy) * uy;
+}
+void Box(int i, float W, float H, float b[4], float& ux, float& uy) {
+    const Element& e = ELEMENTS[i]; float ox, oy, k, x, y; Fit(i, W, H, ox, oy, ux, uy); Placed(i, k, x, y);
     b[0] = ox + (e.x0 * k + x) * ux; b[1] = oy + (e.y0 * k + y) * uy; b[2] = ox + (e.x1 * k + x) * ux; b[3] = oy + (e.y1 * k + y) * uy;
 }
 
@@ -204,6 +214,8 @@ bool InCreatorsBox() {
     __try { const BYTE* const world = *(BYTE**)(g_exe + 0x16148F0); const BYTE* const w = world ? *(BYTE**)(world + 0x22E0) : nullptr; return w && *(int*)(w + 0x304) >= 2; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 bool Shown() { return g_shownMs && GetTickCount64() - (ULONGLONG)g_shownMs <= 150; }
+bool BarsShown() { return g_barsMs && GetTickCount64() - (ULONGLONG)g_barsMs <= 100; }
+void OnBars(void (*with)(float)) { g_with = with; }
 void Remove() { for (Hooks::Patch& p : g_patch) Hooks::Take(p); }
 
 void Poll() {
