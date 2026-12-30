@@ -1,7 +1,7 @@
 # DS2 SOTFS first person - handoff (2026-09-25)
 
 ## State, December 29, 2026 (start here)
-Installed: `DS2Configurator.dll` 2C730F16, `Early\DS2ConfiguratorEarly.dll` 714093F5. Tested outside the game; the user has reported nothing on it yet, so its parts (Weapon Tilt, bow, armor out of view, pointer after Alt+Tab) count as **not played**. What it changed is under its build below.
+Installed: `DS2Configurator.dll` 02714868 (was 2C730F16), `Early\DS2ConfiguratorEarly.dll` 714093F5. Tested outside the game; the user has reported nothing on it yet, so its parts (Weapon Tilt, bow, armor out of view, pointer after Alt+Tab) count as **not played**. What it changed is under its build below.
 Next: hear how those look in the game, then "The one open problem" further down. The larger project's handoff is linked below; its rules hold here too.
 
 ## Handoff, December 27, 2026 (read this first)
@@ -16,6 +16,7 @@ Next: hear how those look in the game, then "The one open problem" further down.
   editor: while it is 1 the player is seen from outside, whatever camera is up. `realtest.cpp` covers it.
 - **Build 15A9C3ED (installed December 28, 2026, was D7D85DBA, not played)** adds the page **Campaigns** (`CampaignsPage` in `menu.cpp`): play,
   edit or start a custom campaign. It shows only while `DS2Campaigns.dll` is loaded. When the level editor opens from it, the pointer stays with the editor (`AfterClose`).
+- **Build 02714868 (installed December 29, 2026, was 2C730F16, not played)**: the user saw the pointer stuck in the middle again. Likely cause: a shop of the level editor's merchant that stood open with nobody there (fixed in `DS2Campaigns.dll`); not proven. This build only adds a line to the log (`Watch` in `window.cpp`): `mouse: the pointer has been in the middle of the screen for 3 s`, with what the game wanted, answered and had free, and whether our menu was open.
 - **Build 2C730F16 (installed December 29, 2026, was 9FBD1D5A, not played)**, asked for after playing:
   - **Weapons pointed too low:** slider Viewmodel, **Weapon Tilt** (`weaponTilt`, 40 degrees up from where the arm holds it, -20 to 60). `Raise()` turns the weapon around its grip, two-handed too. Models face -z and blades run along -y; which weapon is in which hand comes from the slots.
   - **Bow too far left:** `BOW_SIDE` .06, `BOW_REST` .10, drawn straight back along the view; the arrow lies on the line of sight.

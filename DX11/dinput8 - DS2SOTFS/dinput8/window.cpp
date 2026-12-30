@@ -104,7 +104,7 @@ void OnFrame(BYTE* display) {
 // the pointer stays, held in the middle. The game's own wish is what is kept to here.
 const U64 GAME = 0x16751F8; const int INPUT_AT = 0x60, WANTED = 0x66C, ANSWER = 0x668, FREE = 0x684, TITLE_BAR = 0x13B;
 int (WINAPI* g_count)(BOOL) = &ShowCursor;
-int g_took = 0; ULONGLONG g_seenAt = 0; volatile LONG g_putAway = 0;
+int g_took = 0; ULONGLONG g_seenAt = 0; volatile LONG g_putAway = 0, g_stuck = 0; DWORD g_stuckIs[4] = {};      // g_stuck: it was on screen in the middle for a while although the player plays; what the game said then
 bool OnScreen() { CURSORINFO c = { sizeof c }; return GetCursorInfo(&c) && (c.flags & CURSOR_SHOWING) && c.hCursor; }
 void GiveBack() { while (g_took > 0) { g_count(TRUE); --g_took; } g_seenAt = 0; }
 // "ours": the game's window is in front and nothing drawn over the game has the mouse.
@@ -120,11 +120,18 @@ void Pointer(BYTE* game, bool ours, bool inside, bool shown, ULONGLONG now) {
     for (int i = 0; i < 16; ++i) { ++g_took; if (g_count(FALSE) < 0) break; }
     g_seenAt = 0; InterlockedIncrement(&g_putAway);
 }
+// The game holds it in the middle only in play: there for three seconds, it is stuck, whoever wants it. That is only written down, once each time: with what the game wants, answered and has free, and who has the mouse.
+void Watch(BYTE* game, bool front, bool shown, const POINT& p, const RECT& r, ULONGLONG now) {
+    static ULONGLONG since = 0; static bool told = false; BYTE* const in = game ? *(BYTE**)(game + INPUT_AT) : nullptr; const LONG x = p.x - r.right / 2, y = p.y - r.bottom / 2;
+    if (!in || !front || !shown || x > 2 || x < -2 || y > 2 || y < -2) { since = 0; told = false; return; } if (!since) since = now; if (told || now - since < 3000) return;
+    told = true; g_stuckIs[0] = *(DWORD*)(in + WANTED); g_stuckIs[1] = *(DWORD*)(in + ANSWER); g_stuckIs[2] = *(DWORD*)(in + FREE); g_stuckIs[3] = (MenuTakesKeys() ? 1 : 0) | (g_hold ? 2 : 0); InterlockedIncrement(&g_stuck);
+}
 void PointerOf(HWND w) {
     __try {
         if (!w || GetWindowThreadProcessId(w, nullptr) != GetCurrentThreadId()) return;      // the count is this thread's own
-        RECT r; POINT p; const bool inside = GetCursorPos(&p) && ScreenToClient(w, &p) && GetClientRect(w, &r) && PtInRect(&r, p);
+        RECT r = {}; POINT p = {}; const bool inside = GetCursorPos(&p) && ScreenToClient(w, &p) && GetClientRect(w, &r) && PtInRect(&r, p);
         Pointer(*(BYTE**)(g_exe + GAME), GetForegroundWindow() == w && !MenuTakesKeys() && !g_hold, inside, OnScreen(), GetTickCount64());
+        Watch(*(BYTE**)(g_exe + GAME), GetForegroundWindow() == w, OnScreen(), p, r, GetTickCount64());
     } __except (EXCEPTION_EXECUTE_HANDLER) { InterlockedIncrement(&g_faults); }
 }
 
@@ -213,6 +220,7 @@ void Poll() {
     static LONG fitted = 0, w = 0, h = 0, held = 0, faults = 0; if (!g_log) return;
     if (fitted != g_fitted || w != g_isW || h != g_isH || faults != g_faults) { fitted = g_fitted; w = g_isW; h = g_isH; faults = g_faults; g_log("window: borderless %d x %d, frame taken off %ld times, %ld frames, %ld faults", w, h, fitted, g_frames, faults); }
     static LONG away = 0; if (away != g_putAway) { away = g_putAway; g_log("mouse: the pointer was still on screen in play and has been put away (%ld times)", away); }
+    static LONG stuck = 0; if (stuck != g_stuck) { stuck = g_stuck; g_log("mouse: the pointer has been in the middle of the screen for 3 s (wanted %lX, answer %ld, free %lX, menu %lu)", g_stuckIs[0], (long)g_stuckIs[1], g_stuckIs[2], g_stuckIs[3]); }
     static ULONGLONG at = 0; if (held != g_held && GetTickCount64() - at > 5000) { at = GetTickCount64(); held = g_held; g_log("mouse: %ld presses and moves kept from the game", held); }
 }
 } // namespace Window
