@@ -22,8 +22,10 @@ bool InCreator();                       // the character creator is on screen
 bool InCreatorsBox();                   // and has a box or a list over it, which Esc goes back from
 bool Shown();                           // the game shows its bars, its equipment or its souls right now
 bool BarsShown();                       // health and stamina
+bool BarsAt(float& x, float& alpha);    // where the game has them on their way in or out, and how solid; false: not on screen
+bool StaminaLow();                      // stamina is one bar further down, and its place is the MP bar's
 void OnBars(void (*with)(float));       // called on the game's thread with every update of those two, and the time since the last
-const float MANA_BAR = 13.65f;          // the MP bar is as high as the stamina bar and right under it; what the game has there moves down by this
+const float MANA_BAR = 12.15f;          // from one of the two thin bars to the next: a bar is 11 high, and 1.15 lie between health and stamina. What the game has under them moves down by this
 
 // Where the settings put element `i`: a point p of it goes to p * scale + (x, y).
 void  Placed(int i, float& scale, float& x, float& y);

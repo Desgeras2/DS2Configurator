@@ -31,11 +31,13 @@
 //
 // THE START MENU. A5DD0 is its update; + 0x60 of it is the screen opened from it.
 #include <windows.h>
+#include <cmath>
 #include <cstdio>
 #include "controls.h"
 #include "firstperson.h"
 #include "hook.h"
 #include "hud.h"
+#include "prompts.h"
 #include "settings.h"
 
 namespace Controls {
@@ -65,7 +67,7 @@ typedef void (*PadFn)(BYTE*, void*, const int*);
 typedef int (*KindFn)(void**, int, int);
 typedef BYTE (*NextFn)(BYTE*);
 static PadFn g_pad = nullptr; static KindFn g_kind = nullptr; static NextFn g_nextItem = nullptr, g_nextSpell = nullptr;
-static Hooks::Patch g_patch[6] = {};
+static Hooks::Patch g_patch[8] = {};
 static bool g_canKick = false, g_canItem = false, g_canSpell = false;
 static volatile LONG g_kickKeys = 0, g_kicks = 0, g_noKick = 0, g_items = 0, g_spells = 0, g_hotkeys = 0, g_absent = 0;
 static int  g_kick = 0;                         // 1: this frame's, 2: waiting in the queue
@@ -177,6 +179,7 @@ static void Keys(BYTE* pad, const int* map) {
     BYTE* const input = player ? *(BYTE**)(player + 0xE8) : nullptr;
     BYTE* const hand = input ? *(BYTE**)(input + 0x18) : nullptr;
     if (!hand || *(BYTE**)(hand + 0x20) != pad) return;
+    Prompts::Playing();
     int& queued = *(int*)(hand + 0xC0);
     DWORD& pressed = *(DWORD*)(pad + 0x128);
     if (g_itemFor && !--g_itemFor) g_wantItem = 0;
@@ -475,7 +478,7 @@ static void Held(BYTE* pad) {
     auto mute = [&](int vk) { if (!Down(vk)) return; const int code = CodeOf(vk); for (int i = 0; i < n; ++i) if (list[i].key == code && !InMenus(list[i].action) && list[i].action != A_START && (unsigned)list[i].action < 64) bits &= ~(1ull << list[i].action); };
     mute(kickKey); for (int i = 0; i < HOTKEYS; ++i) if (hotkeyItem[i]) mute(hotkey[i]);
 }
-static void HeldIn(BYTE* pad) { __try { Held(pad); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+static void HeldIn(BYTE* pad) { Prompts::Frame(pad); __try { Held(pad); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
 
 // In the middle of a function: everything it may still need is kept.
 static bool PutHeld(BYTE* room, BYTE* st) {
@@ -487,6 +490,37 @@ static bool PutHeld(BYTE* room, BYTE* st) {
     const U64 ours = (U64)&HeldIn, rest = (U64)room; BYTE* w = st;
     memcpy(w, in, sizeof in); w += sizeof in; memcpy(w, &ours, 8); w += 8; memcpy(w, out, sizeof out); w += sizeof out; memcpy(w, &rest, 8);
     void* back = nullptr; return Hooks::Put(g_patch[5], g_exe + RVA_HELD, HELD_IS, sizeof HELD_IS, st, room, &back);
+}
+
+// ---- a jump without a run-up ------------------------------------------------------------
+// The game asks for a jump when its button is pressed and he runs fast enough, and he takes off with
+// his speed, 6 m/s at the least. The player has that one jump: the network his body is played from has
+// no other. Without the run-up it is the same jump, the same height, with the speed he has: straight up
+// when he stands. Where one button is roll and jump, the run-up is what tells them apart: that stays.
+static const BYTE JUMP_IS[15] = { 0x40,0x53,0x48,0x83,0xEC,0x20,0x8B,0x82,0x28,0x01,0x00,0x00,0x48,0x8B,0xD9 };
+static const BYTE LEAP_IS[15] = { 0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x50 };
+static const BYTE STANDS_IS[16] = { 0x48,0x8B,0x89,0x00,0x01,0x00,0x00,0x48,0x85,0xC9,0x74,0x09,0x48,0x8B,0x49,0x10 };
+static const U64 RVA_JUMP = 0x38E810, RVA_LEAP = 0x31E590, RVA_STANDS = 0x3144C0, RVA_MOVES = 0x312AD0;
+typedef bool (*JumpFn)(void**, BYTE*); typedef float* (*LeapFn)(BYTE*, float*);
+static JumpFn g_jump = nullptr; static LeapFn g_leap = nullptr; static bool g_short = false; static volatile LONG g_shorts = 0; static float g_shortSpeed = 0;
+static bool Jump(void** self, BYTE* pad) {
+    const bool yes = g_jump(self, pad); g_short = false; if (yes || !jumpAnytime || !g_leap) return yes;
+    __try {
+        const DWORD pressed = *(DWORD*)(pad + 0x128); if (!(pressed >> 6 & 1) || (pressed >> 5 & 1) || !*self || *self != (void*)Player()) return false;
+        if (!((bool (*)(void*))(g_exe + RVA_STANDS))(*self)) return false;          // as the game asks it: on the ground
+        return g_short = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+static float* Leap(BYTE* self, float* out) {            // how he takes off: x and z over the ground, y up
+    float* const v = g_leap(self, out); if (!g_short) return v;
+    __try {
+        BYTE* const player = Player(); if (!player || *(BYTE**)(self + 8) != player) return v; g_short = false;
+        const BYTE* const moves = ((BYTE* (*)(void*))(g_exe + RVA_MOVES))(player); const float* const m = (const float*)(moves + 0x30);
+        const float speed = sqrtf(m[0] * m[0] + m[2] * m[2]), leap = sqrtf(v[0] * v[0] + v[2] * v[2]);
+        if (!(speed >= 0) || !(leap > 0)) return v;
+        const float k = speed < 0.1f ? 0 : speed < leap ? speed / leap : 1; v[0] *= k; v[2] *= k; g_shortSpeed = leap * k; InterlockedIncrement(&g_shorts);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return v;
 }
 
 static bool Is(U64 at, const BYTE* b, size_t n) { __try { return !memcmp((void*)(g_exe + at), b, n); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; } }
@@ -510,10 +544,13 @@ void Install(U64 exe, void (*log)(const char*, ...)) {
     const bool held = PutHeld(room + 320, room + 384);
     if (held) TakeTop();
     if (Say) Say("keyboard: bindings %s, held keys %s, start menu %s, names %s", input ? "ready" : "NOT found", held ? "hooked" : "NOT where expected", g_top ? "hooked" : "NOT where expected", g_canName ? "ready" : "NOT found");
+    if (Is(RVA_STANDS, STANDS_IS, sizeof STANDS_IS) && Is(RVA_JUMP, JUMP_IS, sizeof JUMP_IS) && Hooks::Put(g_patch[6], exe + RVA_LEAP, LEAP_IS, sizeof LEAP_IS, (void*)&Leap, room + 1024, (void**)&g_leap) && !Hooks::Put(g_patch[7], exe + RVA_JUMP, JUMP_IS, sizeof JUMP_IS, (void*)&Jump, room + 1088, (void**)&g_jump)) Hooks::Take(g_patch[6]);
+    if (Say) Say("controls: a jump without running %s", g_patch[7].at ? "ready" : "NOT found");
     const bool pad = Hooks::Put(g_patch[0], exe + RVA_PAD, PAD_IS, sizeof PAD_IS, (void*)&Pad, room, (void**)&g_pad);
     if (Say) Say("controls: buttons %s, kick %s, items %s, spells %s", pad ? "hooked" : "NOT where expected", kind ? "ready" : "NOT found", item ? "ready" : "NOT found", spell ? "ready" : "NOT found");
 }
 void Poll() {
+    static LONG jumps = 0; if (g_shorts != jumps) { jumps = g_shorts; if (Say) Say("controls: a jump without running, %.1f m/s forward (%ld so far)", g_shortSpeed, jumps); }
     static LONG was = 0; const LONG now = g_kickKeys + g_kicks + g_noKick + g_items + g_spells + g_hotkeys + g_bound + g_equipment + g_backs;
     if (now == was) return; was = now;
     if (Say) Say("controls: kick key %ld times, %ld kicks, %ld with nothing to kick with | hotkeys %ld, %ld items and %ld spells selected, %ld not on him | bindings %ld, equipment by Tab %ld, back by Esc %ld",

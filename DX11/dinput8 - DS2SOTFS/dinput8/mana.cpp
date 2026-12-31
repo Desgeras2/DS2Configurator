@@ -17,10 +17,11 @@
 //     1AB750  (spell) the most castings he has of it
 //   The player: + 0x490 -> 38B990 his stats: + 0x1C attunement, + 0x2F its step, 1 to 10
 //     + 0xB8 -> + 0x484 what his gear multiplies his castings by
-//   4FF820  (windows) the numbers of the game's bars (FeHpStSetting); + 0x04 how fast the
-//             yellow part goes, + 0x0C the least that leaves one, + 0x14 how long it
-//             waits (both in 30ths of a second); + 0x28, + 0x30 the length of the
-//             stamina bar with the least and with the most stamina
+//   4FF820  (windows) the numbers of the game's bars (FeHpStSetting). Health's (used at
+//             611A0) and stamina's: + 0x00, + 0x04 how fast the yellow part goes, + 0x08,
+//             + 0x0C the least that leaves one, + 0x10, + 0x14 how long it waits (in 30ths
+//             of a second); + 0x28, + 0x30 the length of the stamina bar with the least
+//             and with the most stamina
 //
 // The game still does the casting. It is asked with castings that say what the MP
 // allow, and the MP are paid when it says that the spell left the hand. So an herb
@@ -185,17 +186,18 @@ void OnRestore(BYTE* bag, float percent, BYTE up) {
 // ---- the bar -------------------------------------------------------------------------------
 volatile float g_length = 0, g_filled = 0, g_lost = 0; volatile LONG g_show = 0;
 void OnBars(float dt) {                 // with every update of the game's own bars
-    static float lost = 0, wait = 0, had = 0; static bool going = false; static BYTE* of = nullptr; static int turn = 0;
+    static float lost = 0, wait = 0, had = 0; static bool going = false; static BYTE* of = nullptr; static int turn = 0; static LONG cast = 0;
     __try {
         if (!spellMana || !g_ready) { g_show = 0; g_known = false; g_ask = true; of = nullptr; return; }
         if (!Look()) { g_show = 0; return; }
         if (++turn % 8 == 0) Follow(g_bag);                              // a spell he attuned, a ring he put on
         BYTE* const windows = At(World(), 0x22E0); const float* const set = windows ? ((const float*(*)(BYTE*))(g_exe + BARS))(windows) : nullptr;
-        const float speed = set ? set[1] : 0.01f, least = set ? set[3] : 0.015f, rest = (set ? set[5] : 4.0f) / 30, lo = set ? set[10] : 0.1634f, hi = set ? set[12] : 0.3667f;
+        // A spell takes its MP all at once, as a blow takes health: the yellow part waits and goes as health's does, and there is one for every spell, however few MP it costs.
+        const float speed = set ? set[0] : 0.007f, least = set ? set[2] : 0.015f, rest = (set ? set[4] : 40.0f) / 30, lo = set ? set[10] : 0.1634f, hi = set ? set[12] : 0.3667f;
         const float length = min(1.0f, lo + (hi - lo) * (g_most - Most(1)) / (Most(99) - Most(1))), is = length * (g_mp / g_most);
-        if (of != g_player) { of = g_player; lost = had = is; going = false; }
+        const LONG casts = g_casts; const bool spell = casts != cast; cast = casts; if (of != g_player) { of = g_player; lost = had = is; going = false; }
         if (is >= lost) { lost = is; going = false; }
-        else if (is < had) { if (!going) wait = rest; if (lost - is > least) going = true; else if (!going) lost = is; }
+        else if (is < had) { if (!going) wait = rest; if (spell || lost - is > least) going = true; else if (!going) lost = is; }
         if (going && (wait -= dt) < 0) { lost -= speed * 30 * dt; if (lost <= is) { lost = is; going = false; } }
         had = is; g_length = length; g_filled = is; g_lost = min(length, lost); g_show = 1;
     } __except (EXCEPTION_EXECUTE_HANDLER) { InterlockedIncrement(&g_faults); g_show = 0; }

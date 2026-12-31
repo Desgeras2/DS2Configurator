@@ -1989,6 +1989,10 @@ static bool  g_rigHave = false;
 static V3    g_rigP = { 0, 0, 0 }, g_rigV = { 0, 0, 0 };    // filtered ground position, velocity
 static V3    g_rigOff = { 0, 0, 0 };            // filtered minus true
 static float g_eyeH = 1.6f, g_eyeHV = 0.0f, g_standH = 1.6f, g_bobK = 0.25f, g_busyFor = 0.0f, g_lowPose = 0.0f;
+static volatile LONG64 g_swimAt = 0;            // when the campaigns last said that he swims
+static volatile float g_swimSaid = 1.6f;        // and where his eyes are then, over his feet
+static volatile LONG64 g_lowAt = 0; static volatile float g_lowSaid = 0.0f;     // he crouches: when that was last said, and how far his head is down
+static float g_swim = 0.0f, g_swimEye = 1.6f, g_swimMid = 1.6f;    // 1: he swims; his eyes; the same without the strokes
 static float g_neckUnder = 0.19f;               // the neck below the eyes
 static float g_duck = 0.0f;                     // 1: the body is out of the view, in a roll
 static float g_rigWeight = 0.0f;                // 0 in menus, which show him from outside
@@ -2059,13 +2063,17 @@ static float NeckBack() {
 //       +0x1A0              doors, chests, levers, bonfires: +0x20 the one in use,
 //                           +0xB0 1 while it holds him
 //     [player+0xB8]+0x4C8   bit 34: the animation he appears with
-enum Held { HELD_NONE, HELD_LADDER, HELD_EVENT, HELD_SPAWN };
-static const char* const HELD_NAMES[] = { "nothing", "a ladder", "a door, chest or lever", "appearing" };
+enum Held { HELD_NONE, HELD_LADDER, HELD_EVENT, HELD_SPAWN, HELD_HELM };
+static const char* const HELD_NAMES[] = { "nothing", "a ladder", "a door, chest or lever", "appearing", "a ship's wheel" };
 static float g_natural = 0.0f;                  // 1: drawn as animated
+static float g_atHelm = 0.0f;                   // 1: at a ship's wheel, which he has close before him: the eyes are back in his head, to see his hands on it
+static const float HELM_BACK = 0.12f;
 static bool  g_naturalOn = false;
 static volatile LONG g_naturalFrames = 0;
 
+static volatile LONG64 g_takenAt = 0;                 // when a ship last said that his hands are on its wheel
 static int WhatHolds() {
+    if (GetTickCount64() - (ULONGLONG)g_takenAt < 300) return HELD_HELM;
     __try {
         unsigned char* player = (unsigned char*)PlayerObject();
         if (!player) return HELD_NONE;
@@ -2087,13 +2095,27 @@ static void NaturalStep(float dt) {
         if (Log) Log("hands on: %s", HELD_NAMES[what]);
         last = what; walking = 0.0f; wrong = false;
     }
-    // Nobody walks about while something holds him. If he does, it does not.
-    walking = what && g_actionFree && g_camSpeed > 1.0f ? walking + dt : 0.0f;
+    // Nobody walks about while something holds him (a ship takes him along). If he does, it does not.
+    walking = what && what != HELD_HELM && g_actionFree && g_camSpeed > 1.0f ? walking + dt : 0.0f;
     if (walking > 0.7f && !wrong) { wrong = true; if (Log) Log("hands on: he walks - ignored until it ends"); }
     g_naturalOn = what != HELD_NONE && !wrong;
     if (g_naturalOn) InterlockedIncrement(&g_naturalFrames);
     g_natural += ((g_naturalOn ? 1.0f : 0.0f) - g_natural) * (1.0f - expf(-dt * (g_naturalOn ? 12.0f : 7.0f)));
     if (g_natural < 0.001f) g_natural = 0.0f;
+    g_atHelm += ((what == HELD_HELM ? 1.0f : 0.0f) - g_atHelm) * (1.0f - expf(-dt * 7.0f));
+    if (g_atHelm < 0.001f) g_atHelm = 0.0f;
+}
+
+static bool Swimming() { return GetTickCount64() - (ULONGLONG)g_swimAt < 300; }
+void FirstPerson::Swims(bool on, float eyes) {
+    if (on && eyes > 0.2f && eyes < 4.0f) { g_swimSaid = eyes; InterlockedExchange64(&g_swimAt, (LONG64)GetTickCount64()); }
+    else InterlockedExchange64(&g_swimAt, 0);
+}
+
+static float Crouched() { return GetTickCount64() - (ULONGLONG)g_lowAt < 300 ? g_lowSaid : 0.0f; }
+void FirstPerson::Crouches(float lowered) {
+    if (lowered > 0.0f && lowered < 1.0f) { g_lowSaid = lowered; InterlockedExchange64(&g_lowAt, (LONG64)GetTickCount64()); }
+    else InterlockedExchange64(&g_lowAt, 0);
 }
 
 // Once a frame, from whichever comes first, the body or the camera.
@@ -2104,7 +2126,10 @@ static void RigStep(V3 root, float bodyYaw) {
     float dt = Clamp(g_frameDt, 0.0005f, 0.1f);
     g_bodyYawNow = bodyYaw;
     NaturalStep(dt);
-    float raw = g_rawHead[1];
+    // Crouching: how high he stands stays as it was learned, and all of the way down is his eyes'.
+    // The game's eye point may have it in it already; whichever is nearer to him standing is meant.
+    const float low_ = Crouched(); float raw = g_rawHead[1];
+    if (low_ > 0.0f && fabsf(raw + low_ - g_standH) < fabsf(raw - g_standH)) raw += low_;
     V3 miss = root - g_rigP;
     if (!g_rigHave || Length(miss) > 1.0f) {                    // a load, a warp: start there
         g_rigP = root; g_rigV = { 0, 0, 0 };
@@ -2115,6 +2140,11 @@ static void RigStep(V3 root, float bodyYaw) {
         g_rigHave = true;
     } else {
         // Predict with the carried velocity, then correct both from the miss.
+        // Pressed against something that moves, he is pushed off it and back again frame after
+        // frame. Then the eyes follow only where he is on the whole.
+        static V3 rootWas = { 0, 0, 0 }, stepWas = { 0, 0, 0 }; static float shiver = 0.0f; const V3 stepNow = root - rootWas; rootWas = root;
+        const float turned = Dot(stepNow, stepWas), least = 0.002f; stepWas = stepNow;
+        shiver = Clamp(shiver + (turned < -least * least ? dt * 9.0f : -dt * 2.0f), 0.0f, 1.0f); const float calm = 1.0f - 0.8f * Smooth01(shiver) * (g_smoothing > 0.0f ? 1.0f : 0.0f);
         auto track = [&](float& p, float& v, float x, float w) {
             float q = expf(-w * dt);
             p += v * dt;
@@ -2122,9 +2152,9 @@ static void RigStep(V3 root, float bodyYaw) {
             p += (1.0f - q * q) * r;
             v += (1.0f - q) * (1.0f - q) / dt * r;
         };
-        track(g_rigP.x, g_rigV.x, root.x, 16.0f);
-        track(g_rigP.z, g_rigV.z, root.z, 16.0f);
-        track(g_rigP.y, g_rigV.y, root.y, 14.0f);
+        track(g_rigP.x, g_rigV.x, root.x, 16.0f * calm);
+        track(g_rigP.z, g_rigV.z, root.z, 16.0f * calm);
+        track(g_rigP.y, g_rigV.y, root.y, 14.0f * calm);
         V3 off = g_rigP - root;
         float flat = sqrtf(off.x * off.x + off.z * off.z), most = 0.06f * g_smoothing;
         if (flat > most) { float k = flat > 1e-6f ? most / flat : 0.0f; off.x *= k; off.z *= k; }
@@ -2134,7 +2164,7 @@ static void RigStep(V3 root, float bodyYaw) {
     g_rigOff = g_rigP - root;
 
     bool free = g_actionFree && !g_dodgeLatch;
-    if (free && g_camSpeed < 0.05f && fabsf(raw - g_standH) < 0.25f)
+    if (free && low_ <= 0.0f && g_camSpeed < 0.05f && fabsf(raw - g_standH) < 0.25f)
         g_standH += (raw - g_standH) * (1.0f - expf(-dt * 2.0f));
     g_busyFor = free ? 0.0f : g_busyFor + dt;
     // Sitting, lying down, dead: the eyes go all the way with him.
@@ -2143,7 +2173,19 @@ static void RigStep(V3 root, float bodyYaw) {
     float bob = g_dodgeLatch ? 0.6f : free ? g_headBob : 0.45f;
     g_bobK += (bob - g_bobK) * (1.0f - expf(-dt * 8.0f));
     float k = g_bobK + (1.0f - g_bobK) * g_lowPose;
-    Spring(g_eyeH, g_eyeHV, g_standH + (raw - g_standH) * k, 14.0f, dt);
+    // In deep water his feet hang under him, and how high he floats is told. Of the rise and
+    // fall of his strokes as much is kept as of his steps on land.
+    const bool swims = Swimming();
+    if (swims) {
+        const float said = g_swimSaid;
+        if (g_swim < 0.01f) g_swimMid = said;
+        g_swimMid += (said - g_swimMid) * (1.0f - expf(-dt * 1.5f));
+        g_swimEye = g_swimMid + (said - g_swimMid) * g_headBob;
+    }
+    g_swim += ((swims ? 1.0f : 0.0f) - g_swim) * (1.0f - expf(-dt * 6.0f));
+    if (g_swim < 0.001f) g_swim = 0.0f;
+    const float land = g_standH + (raw - g_standH) * k - low_;
+    Spring(g_eyeH, g_eyeHV, land + (g_swimEye - land) * g_swim, 14.0f, dt);
     static float duckV = 0.0f;
     Spring(g_duck, duckV, g_dodgeLatch ? 1.0f : 0.0f, g_dodgeLatch ? 20.0f : 10.0f, dt);
     g_rigWeight += ((g_inMenu || g_naturalOn ? 0.0f : 1.0f) - g_rigWeight) * (1.0f - expf(-dt * 15.0f));
@@ -2158,7 +2200,7 @@ static void RigStep(V3 root, float bodyYaw) {
 }
 
 static V3 EyeAt(V3 root, float bodyYaw, float viewYaw) {
-    float a = EYE_FORWARD + g_menuAhead + 0.12f * DownPart() * g_natural;     // the body is not hung then: past its collar
+    float a = EYE_FORWARD + g_menuAhead + 0.12f * DownPart() * g_natural - HELM_BACK * g_atHelm;     // the body is not hung then: past its collar
     V3 e = root + g_rigOff;
     e.x += sinf(viewYaw) * a; e.z += cosf(viewYaw) * a; e.y += g_eyeH;
     if (g_lowPose > 0.001f) {                                   // his head is not over his feet then
@@ -2452,7 +2494,17 @@ static void Shoulder(unsigned char* op) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
+// Nearer or farther: the game's own number for it (operator +0x348, the camera's +0xD48)
+// goes there within a fifth of a second, on the game's own frames.
+static volatile float g_farWant = 0.0f, g_farNow = 0.0f;
+static volatile ULONGLONG g_farAt = 0;
+static void Farther(unsigned char* op, float dt) {
+    if (g_farNow <= 0.0f || g_farWant <= 0.0f || !(dt > 0.0f && dt < 1.0f)) return;
+    const float left = g_farWant - g_farNow, now = fabsf(left) < 0.002f ? g_farWant : g_farNow + left * (1.0f - expf(-12.0f * dt));
+    __try { *(float*)(op + 0x348) = now; g_farNow = now; g_farAt = GetTickCount64(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
 static void FollowUpdate(unsigned char* op, float dt) {
+    Farther(op, dt);
     g_followUpdate(op, dt);
     ReadView(op - OFF_FOLLOW_IN_INGAME, dt);
     if (!g_pivotFromBody) Shoulder(op);
@@ -2558,7 +2610,7 @@ static float g_twoHands = 0.0f;         // 1 while both hands share one grip
 static float g_wristWas = 0.0f, g_wristNow = 0.0f;   // for the log
 // Between actions the hands are kept at least this far under and ahead of his
 // eyes. A swing is left as it was animated.
-static float HOLD_BELOW = 0.24f;
+static float HOLD_BELOW = 0.18f;
 static const float HOLD_AHEAD = 0.34f, HOLD_MOST = 0.35f, HOLD_RATE = 5.0f;
 static float g_holdUp = 0.0f, g_holdAhead = 0.0f;
 // Running carries the weapon low and pointing behind him, out of view. While he
@@ -2583,8 +2635,9 @@ static const void* g_armSkeleton = nullptr;
 static int  g_armCount = 0;
 static Arm  g_arms[2];
 // Which piece of an arm each bone moves with: 0 none, then for each arm
-// upper arm, forearm, hand (1 2 3 and 4 5 6). Twist bones go with their piece.
+// upper arm, forearm, hand (1 2 3 and 4 5 6), then what bends the skin between them (BendSkin): 7 8 the forearms' twist, 9 10 the elbows.
 static unsigned char g_armPart[MAX_BONES];
+static int g_skin[2][2] = { { -1, -1 }, { -1, -1 } };           // each arm's twist bone and elbow bone, once they are told apart
 
 // The arms are the two branches of one bone that carry whole hands (over twenty
 // bones each); nothing else on a human skeleton does. Parents come first.
@@ -2626,7 +2679,7 @@ static bool FindArmsWith(const unsigned char* skeleton, int count, int leastArm,
             if (part) g_armPart[i] = (unsigned char)(a * 3 + part);
         }
     }
-    g_armSkeleton = skeleton; g_armCount = count;
+    g_armSkeleton = skeleton; g_armCount = count; g_skin[0][0] = g_skin[0][1] = g_skin[1][0] = g_skin[1][1] = -1;
     return true;
 }
 
@@ -2696,7 +2749,7 @@ static V3    g_handOffset = { 0, 0, 0 };        // the position sliders: right, 
 // One weapon in each hand: the game's stance has one hand low by the hip and
 // the other half raised. Between actions both come most of the way to an even
 // place in the view.
-static const float EVEN_SIDE = 0.23f, EVEN_PART = 0.6f, EVEN_MOST = 0.22f;
+static const float EVEN_SIDE = 0.23f, EVEN_PART = 0.9f, EVEN_MOST = 0.30f;
 static V3    g_even[2] = { { 0, 0, 0 }, { 0, 0, 0 } };
 static float g_side[2] = { 1.0f, -1.0f };       // which side of him each arm is on
 // A bow: the arrow this far to its own side, and between shots the bow in front of him.
@@ -2762,7 +2815,7 @@ static void PlaceHands(const Grip* now, float k, float nearer, Grip* out) {
 // from the grip (measured on their models), so what is drawn in a hand says where the
 // blade points from that hand. Between actions it is raised to at least g_weaponTilt over
 // the line he looks along; one that is held higher stays. Shields and bows are not.
-static float g_weaponTilt = 0.70f;              // the menu's, radians
+static float g_weaponTilt = 1.13f;              // the menu's, radians
 static V3    g_blade[2] = { { 0, 0, 0 }, { 0, 0, 0 } };        // in the hand's own space
 static Q4    g_handTurn[2] = { { 0, 0, 0, 1 }, { 0, 0, 0, 1 } };
 static LONG  g_bladeAt[2] = { 0, 0 };
@@ -2787,9 +2840,9 @@ static Q4 Raise(int a, Q4 turn, Q4 look) {
     V3 d = Rotate(back, Rotate(turn, g_blade[a]));
     float over = asinf(Clamp(d.y, -1.0f, 1.0f)), flat = sqrtf(d.x * d.x + d.z * d.z);
     g_bladeWas = g_bladeNow = over;
-    if (over >= g_weaponTilt || d.z < -0.2f) return none;               // high enough, or behind him
+    if (over >= g_weaponTilt || d.z < -0.4f) return none;               // high enough, or behind him
     V3 way = flat > 0.05f ? V3{ d.x / flat, 0, d.z / flat } : V3{ 0, 0, 1 };
-    float use = Clamp(g_weaponTilt - over, 0.0f, 1.2f) * Smooth01((d.z + 0.2f) / 0.4f), to = over + use;
+    float use = Clamp(g_weaponTilt - over, 0.0f, 2.2f) * Smooth01((d.z + 0.4f) / 0.25f), to = over + use;      // one held across him is raised in full
     g_bladeNow = to;
     V3 goal = { way.x * cosf(to), sinf(to), way.z * cosf(to) };
     return Between(Rotate(look, d), Rotate(look, goal));
@@ -2802,12 +2855,13 @@ static LONG  g_heldAt[2] = { 0, 0 };            // the frame something was last 
 static float g_empty[2] = { 0, 0 };
 static float g_fistWas = 0.0f, g_fistNow = 0.0f;       // for the log: down from the view, radians
 static volatile LONG g_emptyFrames = 0;
+void FirstPerson::HandsTaken(bool taken) { InterlockedExchange64(&g_takenAt, taken ? (LONG64)GetTickCount64() : 0); }
 
 // Once a frame: learn the standing grip, and ease what depends on time.
 static void EaseArms(const Grip* now, float dt) {
     if (dt > 0.1f) dt = 0.1f;
     static float weightV = 0.0f;
-    Spring(g_armWeight, weightV, g_dodgeLatch || g_inMenu || g_naturalOn ? 0.0f : 1.0f, g_dodgeLatch ? 18.0f : 12.0f, dt);
+    Spring(g_armWeight, weightV, g_dodgeLatch || g_inMenu || g_naturalOn || Swimming() ? 0.0f : 1.0f, g_dodgeLatch ? 18.0f : 12.0f, dt);
     g_armWeight = Clamp(g_armWeight, 0.0f, 1.0f);
 
     float sf = 1.0f - expf(-dt * 9.0f);
@@ -2971,7 +3025,7 @@ static void ArmReport(unsigned char* self, const char* why) {
 // He is drawn as several models - boots, trousers, chest, gloves, hair - each
 // with its own copy of the bones it needs. The one with both hands is solved;
 // every other one follows it bone for bone, so a sleeve goes with its arm.
-static Piece g_piece[7];                                        // what each part of an arm did
+static Piece g_piece[11];                                       // what each part of an arm did
 static bool  g_armsOn = false;
 static float g_reachK = 1.0f, g_reachNear = 0.0f;
 static Piece g_hang;                                            // the whole body, hung from the eyes
@@ -2988,6 +3042,46 @@ static PartMap g_maps[32];
 static int   g_mapN = 0;
 static volatile LONG g_piecesMoved = 0, g_mapped = 0, g_noHands = 0;
 
+// THE SKIN OF AN ARM. Two bones at the elbow only bend skin, and the game makes them out of
+// the others (0x24DA20, rules in c0001.flvpwv): the forearm's twist is the forearm turned about
+// its length by half of what the hand is turned, the elbow the forearm turned back by half of
+// its bend. A hand that is turned here without them is wrung off at the wrist and looks thin.
+// So once the hands are placed the same rules are followed again. They are known by what they
+// do: both start where the forearm does, and only the twist is a pure turn about its length.
+static Q4 Inverse(Q4 q) { return { -q.x, -q.y, -q.z, q.w }; }
+static float TurnAboutX(Q4 q) { return WrapAngle(2.0f * atan2f(q.x, q.w)); }
+static Q4 AboutX(float a) { return { sinf(a * 0.5f), 0, 0, cosf(a * 0.5f) }; }
+static const float WRIST_TWIST = 0.55f, FORE_ROLL = 1.4f;       // what stays between hand and forearm; the most a forearm is rolled for the rest, radians
+static float g_twistWas = 0.0f, g_twistNow = 0.0f;              // for the log
+static void FindSkin(const float* bone, int count) {
+    const BoneLink* link = *(const BoneLink* const*)((const unsigned char*)g_armSkeleton + 0x20);
+    for (int a = 0; a < 2; a++) {
+        if (g_skin[a][0] >= 0) continue;
+        int two[2] = { -1, -1 }, n = 0; const int fore = g_arms[a].fore;
+        for (int i = fore + 1; i < count; i++) if (link[i].parent == g_arms[a].upper && Length(*(const V3*)(bone + i * 12) - *(const V3*)(bone + fore * 12)) < 0.002f) { if (n < 2) two[n] = i; n++; }
+        if (n != 2) continue;
+        float off[2]; for (int k = 0; k < 2; k++) { const Q4 q = Multiply(Inverse(*(const Q4*)(bone + fore * 12 + 4)), *(const Q4*)(bone + two[k] * 12 + 4)); off[k] = sqrtf(q.y * q.y + q.z * q.z); }
+        const int twist = off[0] < off[1] ? 0 : 1; if (off[twist] > 0.01f || off[1 - twist] < 0.03f) continue;      // a straight arm does not tell
+        g_skin[a][0] = two[twist]; g_skin[a][1] = two[1 - twist]; g_armPart[two[twist]] = (unsigned char)(7 + a); g_armPart[two[1 - twist]] = (unsigned char)(9 + a); g_mapN = 0;
+        if (Log) Log("arm %d: its twist is bone %d, its elbow bone %d", a, two[twist], two[1 - twist]);
+    }
+}
+// After the hands: the forearm is rolled for what the wrist should not take, and both skin bones are made again.
+static void BendSkin(const float* bone, int a) {
+    const auto turn = [&](int i) { return *(const Q4*)(bone + i * 12 + 4); };
+    const Q4 upper = turn(g_arms[a].upper), fore = turn(g_arms[a].fore), hand = turn(g_arms[a].hand); Piece* const p = g_piece + a * 3; const V3 wrist = *(const V3*)(bone + g_arms[a].hand * 12) - *(const V3*)(bone + g_arms[a].fore * 12);
+    p[7 - 2 * a] = p[9 - 2 * a] = p[2];
+    if (g_skin[a][0] < 0 || Dot(Rotate(fore, { 1, 0, 0 }), wrist) < 0.98f * Length(wrist)) return;
+    const Q4 twist = turn(g_skin[a][0]), elbow = turn(g_skin[a][1]), upperNew = Multiply(p[1].turn, upper), handNew = Multiply(p[3].turn, hand); Q4 foreNew = Multiply(p[2].turn, fore);
+    const float had = WrapAngle(2.0f * TurnAboutX(Multiply(Inverse(fore), twist))), now = had + WrapAngle(TurnAboutX(Multiply(Inverse(foreNew), handNew)) - TurnAboutX(Multiply(Inverse(fore), hand)));
+    const float keep = max(WRIST_TWIST, min(fabsf(had), 1.0f)), roll = Clamp(now - Clamp(now, -keep, keep), -FORE_ROLL, FORE_ROLL) * (1.0f - g_bow); if (a == 1) { g_twistWas = now; g_twistNow = now - roll; }
+    foreNew = Multiply(foreNew, AboutX(roll)); p[2].turn = Multiply(foreNew, Inverse(fore));
+    const Q4 half = Multiply(Inverse(fore), elbow), back = Multiply(Inverse(half), Inverse(half)), made = Multiply(Multiply(Inverse(upper), fore), Inverse(back));      // back: how it is bent; made: how it was made, straight
+    Q4 bend = Multiply(Inverse(made), Multiply(Inverse(upperNew), foreNew)); if (bend.w < 0) bend = { -bend.x, -bend.y, -bend.z, -bend.w };
+    const Q4 twistNew = Multiply(foreNew, AboutX((now - roll) * 0.5f)), elbowNew = Multiply(foreNew, Inverse(Toward({ 0, 0, 0, 1 }, bend, 0.5f)));
+    p[7 - 2 * a].turn = Multiply(twistNew, Inverse(twist)); p[9 - 2 * a].turn = Multiply(elbowNew, Inverse(elbow));
+}
+
 static bool SolveArms(float* bone, int count, V3 neck) {
     auto at = [&](int i) { return *(V3*)(bone + i * 12); };
     // Measured from the neck the arms hang on. Where the hands go is set by the
@@ -2997,7 +3091,14 @@ static bool SolveArms(float* bone, int count, V3 neck) {
     for (int a = 0; a < 2; a++) now[a] = { at(g_arms[a].hand) - eye0, *(Q4*)(bone + g_arms[a].hand * 12 + 4) };
     for (int a = 0; a < 2; a++) g_side[a] = at(g_arms[a].upper).x < neck.x ? -1.0f : 1.0f;
     if (g_armDt > 0.0f) { EaseArms(now, g_armDt); g_armDt = 0.0f; }    // on the first piece of armor
-    if (g_armWeight < 0.005f) return false;
+    FindSkin(bone, count); if (g_armWeight < 0.005f) {
+        // At a ship's wheel his arms are as the ship has them; they are still known from the rest of him (Hang).
+        if (g_atHelm > 0.005f) for (int a = 0; a < 2; a++) for (int i = 0; i < 3; i++) { const V3 p = at(i == 0 ? g_arms[a].upper : i == 1 ? g_arms[a].fore : g_arms[a].hand); g_piece[a * 3 + 1 + i] = { { 0, 0, 0, 1 }, p, p }; if (i == 1) {
+            // The plates on his shoulders would stand before his eyes: the shoulder goes back with his chest, around an elbow that stays.
+            g_piece[7 + a] = g_piece[9 + a] = g_piece[a * 3 + 2]; const V3 arm = p - at(g_arms[a].upper); g_piece[a * 3 + 1] = { Between(arm, arm - g_torsoStep), p, p };
+        } }
+        return g_atHelm > 0.005f;
+    }
     V3 eye = eye0 + (neck + Rotate(YawQ(-g_shownYaw), { 0, NeckUnder(), NeckBack() }) - eye0) * g_armWeight;
     float upperLen[2], foreLen[2];
     for (int a = 0; a < 2; a++) {
@@ -3132,11 +3233,22 @@ static bool SolveArms(float* bone, int count, V3 neck) {
         to[a].turn = Multiply({ 0, s, 0, c }, Multiply({ 0, 0, -s, c }, to[a].turn));
     }
 
+    const auto Knuckles = [&](int a) {                          // the roots of the fingers, from the wrist
+        const BoneLink* link = *(const BoneLink* const*)((const unsigned char*)g_armSkeleton + 0x20); V3 sum = { 0, 0, 0 }; int n = 0;
+        for (int i = g_arms[a].hand + 1; i < count; i++) if (link[i].parent == g_arms[a].hand) { const V3 v = at(i) - at(g_arms[a].hand); if (Length(v) > 0.01f) { sum = sum + v; n++; } }
+        return n ? sum * (1.0f / n) : sum; };
     // The blades, last of all: up, as far as the menu says.
     if (g_raise * g_armWeight > 0.002f) {
         const float much = g_raise * g_armWeight * (1.0f - g_bow);
         bool any = false; Q4 up[2] = { { 0, 0, 0, 1 }, { 0, 0, 0, 1 } };
-        for (int a = 0; a < 2; a++) if (HoldsBlade(a)) { up[a] = Toward(up[a], Raise(a, to[a].turn, viewed), much); any = true; }
+        for (int a = 0; a < 2; a++) if (HoldsBlade(a)) {
+            Q4 all = Raise(a, to[a].turn, viewed);
+            // Then around the blade, which stays where it points, until the hand goes on from the forearm.
+            const V3 blade = Rotate(Multiply(all, to[a].turn), g_blade[a]), along = eye + to[a].at - newElbow[a], fist = Rotate(Multiply(Multiply(all, to[a].turn), Inverse(now[a].turn)), Knuckles(a));
+            const V3 f = along - blade * Dot(along, blade), h = fist - blade * Dot(fist, blade); const float fl = Length(f), hl = Length(h);
+            if (Rotate(Inverse(viewed), blade).z > -0.2f && fl > 0.03f && hl > 0.02f) all = Multiply(Toward({ 0, 0, 0, 1 }, Between(h * (1 / hl), f * (1 / fl)), Clamp((fl / Length(along) - 0.1f) * 5.0f, 0, 1) * (1.0f - g_twoHands)), all);
+            up[a] = Toward(up[a], all, much); any = true;
+        }
         if (any && g_twoHands > 0.01f) {                        // both hands on it: they go around the grip with it
             const int with = HoldsBlade(0) ? 0 : 1;
             up[1 - with] = Toward(up[1 - with], up[with], g_twoHands);
@@ -3187,6 +3299,7 @@ static bool SolveArms(float* bone, int count, V3 neck) {
         piece[a * 3 + 1] = { Between(elbow - shoulder, newElbow[a] - shoulder), shoulder, shoulder };
         piece[a * 3 + 2] = { Between(wrist - elbow, hand - newElbow[a]), elbow, newElbow[a] };
         piece[a * 3 + 3] = { Multiply(to[a].turn, { -now[a].turn.x, -now[a].turn.y, -now[a].turn.z, now[a].turn.w }), wrist, hand };
+        BendSkin(bone, a);
     }
     return true;
 }
@@ -3199,7 +3312,7 @@ static const unsigned char* PartsOf(const unsigned char* skeleton, int count, co
     PartMap& m = g_maps[g_mapN < 32 ? g_mapN++ : turn++ % 32];
     m.skeleton = skeleton; m.count = count; m.of = g_armSkeleton;
     const BoneLink* link = *(const BoneLink* const*)(skeleton + 0x20);
-    int same = 0;
+    int same = 0; bool sure = true;
     for (int i = 0; i < count; i++) {
         V3 p = *(const V3*)(bone + i * 12);
         float best = 1e9f; int with = -1;
@@ -3208,12 +3321,14 @@ static const unsigned char* PartsOf(const unsigned char* skeleton, int count, co
             if (!(d < 0.004f)) continue;
             const float *a = bone + i * 12 + 4, *q = g_was + k * 12 + 4;
             float turned = 1.0f - fabsf(a[0] * q[0] + a[1] * q[1] + a[2] * q[2] + a[3] * q[3]);
+            if (with >= 0 && g_armPart[k] != g_armPart[with] && fabsf(d + turned - best) < 2e-5f) sure = false;
             if (d + turned < best) { best = d + turned; with = k; }
         }
         int up = link[i].parent;
         m.part[i] = with >= 0 ? g_armPart[with] : up >= 0 && up < i ? m.part[up] : 0;
         if (m.part[i]) same++;
     }
+    if (!sure) { m.of = nullptr; return m.part; }      // two bones that cannot be told apart in this pose: asked again the next time
     InterlockedIncrement(&g_mapped);
     if (Log) Log("body: a model of %d bones follows, %d of them with the arms", count, same);
     return m.part;
@@ -3283,7 +3398,7 @@ static void Hang(V3 neck) {
     V3 root = g_bodyAxis[3];
     float bodyYaw = atan2f(g_bodyAxis[2].x, g_bodyAxis[2].z);
     g_clear = (1.0f - Smooth01(DownPart() / 0.5f)) * (1.0f - g_duck);
-    g_clearArms = g_clear * 0.5f * (1.0f - g_bow);              // a bow needs all of his reach
+    g_clearArms = g_clear * 0.5f * (1.0f - g_bow) * (1.0f - g_raise);      // a bow needs all of his reach, and so do hands held up in front of him
     V3 eye = EyeAt(root, bodyYaw, g_viewYaw) + g_aimOff;
     g_planRoot = root; g_planEye = eye; g_planYaw = g_viewYaw; g_planPitch = g_viewPitch;
     float heading = g_viewYaw + g_shownYaw;
@@ -3292,6 +3407,7 @@ static void Hang(V3 neck) {
     g_hang = { YawQ(WrapAngle(heading - bodyYaw) * g_rigWeight), neck, neck + (into - neck) * g_rigWeight };
     g_neckSeen[0] = neck.x; g_neckSeen[1] = neck.y; g_neckSeen[2] = neck.z;
     V3 step = Rotate(YawQ(g_viewYaw), V3{ 0, -CLEAR_UNDER, -CLEAR_BACK } * ((g_clear - g_clearArms) * g_rigWeight * g_armWeight));
+    step = step + (g_bodyAxis[1] * -0.26f + g_bodyAxis[2] * -0.26f) * (g_atHelm * (1.0f - g_armWeight));      // his eyes are behind his collar then
     g_torsoStep = { Dot(step, g_bodyAxis[0]), Dot(step, g_bodyAxis[1]), Dot(step, g_bodyAxis[2]) };
 }
 
@@ -3329,7 +3445,7 @@ static void DrawnPose(unsigned char* self) {
 
     TakeAxes(self);
     V3 neck = (*(V3*)(bone + g_arms[0].collar * 12) + *(V3*)(bone + g_arms[1].collar * 12)) * 0.5f;
-    if (g_actionFree && !g_dodgeLatch && g_camSpeed < 0.05f) {
+    if (g_actionFree && !g_dodgeLatch && g_camSpeed < 0.05f && Crouched() <= 0.0f) {
         float under = Clamp(g_standH - neck.y, 0.14f, 0.28f);
         g_neckUnder += (under - g_neckUnder) * (1.0f - expf(-g_frameDt * 2.0f));
     }
@@ -3664,7 +3780,39 @@ static void InstallShots() {
     if (Log) Log("shots: %s", ok ? "hooked" : "not where expected - NOT hooked, spells go the way he faces");
 }
 
-static void InstallCamera() {    SwapSlot(RVA_FOLLOW_SLOT4, RVA_FOLLOW_UPDATE, (void*)&FollowUpdate, (void**)&g_followUpdate, "camera: eyes");
+// THE GAME SHAKES THE VIEW, in third person from three meters behind him: whatever is
+// heavy near him, a thing of the map as well as a giant, turns the finished camera a
+// little each frame, more the nearer he is to it. From his own eyes the whole world
+// trembles with it, and so do his hands, which follow the view. So in first person only
+// as much of it is kept as the menu says, none unless asked for.
+//     49B15D  in the follow camera's update: 49B770(operator, frame) turns +0x10..+0x30
+static const uintptr_t RVA_SHAKE_CALL = 0x49B15D, RVA_SHAKE = 0x49B770;
+static Hooks::Patch g_shakePatch = {};
+static float g_shakeKept = 0.0f;
+static volatile LONG g_shakeFrames = 0; static float g_shakeMost = 0.0f;
+static unsigned char Shake(unsigned char* op, void* frame) {
+    float was[12]; memcpy(was, op + 0x10, sizeof was);
+    const unsigned char r = ((unsigned char (*)(unsigned char*, void*))(g_base + RVA_SHAKE))(op, frame);
+    if (!r || !g_pivotFromBody || !g_viewOurs) return r;
+    float* const m = (float*)(op + 0x10); float most = 0;
+    for (int i = 0; i < 12; i++) if (i % 4 != 3) { const float d = fabsf(m[i] - was[i]); if (d > most) most = d; }
+    if (most < 0.00002f) return r;
+    if (g_shakeKept <= 0.0f) memcpy(m, was, sizeof was);
+    else if (g_shakeKept < 1.0f) {
+        V3 a[3]; for (int i = 0; i < 3; i++) { const V3 o = *(const V3*)(was + i * 4); a[i] = o + (*(const V3*)(m + i * 4) - o) * g_shakeKept; }
+        a[2] = a[2] * (1.0f / Length(a[2])); a[0] = a[0] - a[2] * Dot(a[0], a[2]); a[0] = a[0] * (1.0f / Length(a[0])); a[1] = Cross(a[2], a[0]);
+        for (int i = 0; i < 3; i++) *(V3*)(m + i * 4) = a[i];
+    }
+    InterlockedIncrement(&g_shakeFrames); static ULONGLONG told = 0; const ULONGLONG t = GetTickCount64(); if (most > g_shakeMost) g_shakeMost = most;
+    if (Log && (!told || t - told > 20000)) { told = t; Log("first person: the game shakes the view, by up to %.2f degrees; %.0f%% of it is kept", g_shakeMost * 57.3f, g_shakeKept * 100); g_shakeMost = 0; }
+    return r;
+}
+static void InstallShake() {
+    const bool ok = Hooks::PutCall(g_shakePatch, g_base + RVA_SHAKE_CALL, g_base + RVA_SHAKE, (void*)&Shake, Hooks::RoomNear(g_base));
+    if (Log) Log("camera: the game's shaking %s", ok ? "hooked" : "is not where expected - NOT hooked, first person shakes with it");
+}
+
+static void InstallCamera() {    InstallShake(); SwapSlot(RVA_FOLLOW_SLOT4, RVA_FOLLOW_UPDATE, (void*)&FollowUpdate, (void**)&g_followUpdate, "camera: eyes");
     SwapSlot(RVA_INGAME_SLOT4, RVA_INGAME_UPDATE, (void*)&IngameUpdate, (void**)&g_ingameUpdate, "camera: aiming view");
     SwapSlot(RVA_DRAWN_POSE_SLOT4, RVA_DRAWN_POSE_UPDATE, (void*)&PoseUpdate, (void**)&g_poseUpdate, "arms: drawn pose");
     SwapSlot(RVA_HELD_SLOT4, RVA_HELD_UPDATE, (void*)&HeldUpdate, (void**)&g_heldUpdate, "arms: held weapon");
@@ -3694,6 +3842,7 @@ static void InstallCamera() {    SwapSlot(RVA_FOLLOW_SLOT4, RVA_FOLLOW_UPDATE, (
 }
 
 static void RemoveCamera() {
+    Hooks::Take(g_shakePatch);
     if (g_wallAt) { WriteCodeBytes(g_wallAt, g_wallSaved, sizeof(g_wallSaved)); g_wallAt = nullptr; }
     RestoreSlot(RVA_HELD_SLOT4, (void*)&HeldUpdate, (void*)g_heldUpdate);
     RestoreSlot(RVA_DRAWN_POSE_SLOT4, (void*)&PoseUpdate, (void*)g_poseUpdate);
@@ -4812,6 +4961,8 @@ void SetArms(float up, float ahead, float pitch, float downAhead) {
     g_armUp = up; g_armAhead = ahead; g_armPitch = pitch; g_downAhead = downAhead;
 }
 
+void SetShake(float kept) { g_shakeKept = Clamp(kept, 0.0f, 1.0f); }
+
 void SetHands(float below, float wristDegrees) {
     if (below > 0.0f && below < 0.8f) HOLD_BELOW = below;
     if (wristDegrees >= 0.0f && wristDegrees <= 180.0f) g_wristMost = wristDegrees * 0.01745329252f;
@@ -4826,7 +4977,7 @@ void SetFieldOfView(float vertical) {
     if (vertical > 0.1f && vertical < 3.1f) g_halfView = vertical * 0.5f;
 }
 
-void SetWeaponTilt(float degrees) { g_weaponTilt = Clamp(degrees, -30.0f, 75.0f) * 0.01745329252f; }
+void SetWeaponTilt(float degrees) { g_weaponTilt = Clamp(degrees, -30.0f, 85.0f) * 0.01745329252f; }
 
 void SetDualWield(float apart, float degrees) {
     g_dualSide = Clamp(apart, 0.2f, 1.0f) * 0.5f;
@@ -4844,6 +4995,10 @@ void SetHeadCamera(bool on, float bias) {
     if (!on) g_eyeHave = false;
 }
 
+float ThirdPersonDistance(float want) {
+    g_farWant = want; if (want <= 0.0f || g_farNow <= 0.0f || GetTickCount64() - g_farAt > 300) g_farNow = want;      // no frames to do it on: at once
+    return g_farNow;
+}
 void SetThirdPerson(float side) { g_side3 = Clamp(side, -1.5f, 1.5f); }
 
 int GameView() { return g_viewNow; }

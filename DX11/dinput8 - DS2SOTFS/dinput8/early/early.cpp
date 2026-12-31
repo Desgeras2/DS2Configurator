@@ -1,12 +1,16 @@
-// DS2ConfiguratorEarly.dll, in DLLMods\Early: borderless at the screen's real size.
+// DS2ConfiguratorEarly.dll, in DLLMods\Early: what has to be there before the game starts.
 //
-// A game that does not tell Windows it knows about screen scaling is given a smaller
+// The pictures of keys for the button prompts (keycaps.h): the game may load its fonts
+// before its first frame, so they are put into them from here.
+//
+// Borderless at the screen's real size. A game that does not tell Windows it knows about screen scaling is given a smaller
 // screen than there is (1536 x 864 on a 1920 x 1080 screen at 125%) and its picture
 // is stretched. That can only be told before the first window, and the configurator
-// itself is loaded on the first frame. So this does that one thing, when the
-// configurator's file asks for borderless, and nothing else. Without it borderless
+// itself is loaded on the first frame. So this does that, when the
+// configurator's file asks for borderless. Without it borderless
 // still works, only softer on a scaled screen.
 #include <windows.h>
+#include "keycaps.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -21,7 +25,8 @@ static bool WantsBorderless(HMODULE self) {
     for (const char* l = text; l; l = strchr(l, '\n'), l = l ? l + 1 : l) { char v[16] = { 0 }; if (sscanf(l, " Borderless = %15s", v) == 1) on = !_stricmp(v, "True"); }
     return on;
 }
+extern "C" __declspec(dllexport) Keycaps::Count DS2ConfiguratorEarly_Keys() { return Keycaps::Made(); }
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
-    if (reason == DLL_PROCESS_ATTACH) { DisableThreadLibraryCalls(self); if (WantsBorderless(self)) SetProcessDPIAware(); }
+    if (reason == DLL_PROCESS_ATTACH) { DisableThreadLibraryCalls(self); if (WantsBorderless(self)) SetProcessDPIAware(); Keycaps::Install((Keycaps::U64)GetModuleHandleA(nullptr)); }
     return TRUE;
 }

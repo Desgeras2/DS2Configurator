@@ -17,12 +17,16 @@ static int TestChoices(Choice* o, int) { const struct { int id; bool s; const ch
 #define Choices TestChoices
 #include "hud.h"
 #include "mana.h"
-namespace Hud { static bool t_bars = false; static bool TestBars() { return t_bars; } }
+namespace Hud { static bool t_bars = false; static float t_x = 9, t_alpha = 1; static bool TestBars(float& x, float& a) { x = t_x; a = t_alpha; return t_bars && a > 0; } }
 namespace Mana { static float t_bar[3]; static bool TestBar(float& l, float& f, float& y) { l = t_bar[0]; f = t_bar[1]; y = t_bar[2]; return true; } }
-#define BarsShown TestBars
+#define BarsAt TestBars
+extern "C" { __declspec(dllexport) int TestSecond = 1; }
+namespace Hud { static bool TestLow() { return TestSecond != 0; } }
+#define StaminaLow TestLow
 #define Bar TestBar
 #include "menu.cpp"
 extern "C" __declspec(dllexport) void TestMana(int on, float l, float f, float y) { spellMana = on != 0; Hud::t_bars = on > 1; Mana::t_bar[0] = l; Mana::t_bar[1] = l * f; Mana::t_bar[2] = l * y; }
+extern "C" __declspec(dllexport) void TestFade(float x, float a) { Hud::t_x = x; Hud::t_alpha = a; }
 extern "C" __declspec(dllexport) void TestSight(float s) { reticle = s > 0; reticleSize = s; }
 extern "C" __declspec(dllexport) void TestScreen(int w, int h) { tW = w; tH = h; }
 extern "C" __declspec(dllexport) void TestAskFor(int on) { Controls::t_ask = on != 0; }

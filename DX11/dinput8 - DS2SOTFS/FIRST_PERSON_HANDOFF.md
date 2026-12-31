@@ -1,14 +1,56 @@
 # DS2 SOTFS first person - handoff (2026-09-25)
 
-## MP bar, December 30, 2026, late (newest)
+## Key prompts, hands, screen shake, December 31, 2026, last (newest)
 
-INSTALLED as `DS2Configurator.dll` D2ACC6DE; the Early DLL is unchanged. NOT PLAYED. All tests pass outside the game (`runmana`, `runhud`, `runui`, `runreal`, `runwin`, `runarm`). Committed and pushed; the user began testing it the same evening. Backup: `Documents\Mod Backups\DS2 2026-12-30 before the MP bar`.
+INSTALLED as `DS2Configurator.dll` F3985430, `Early\DS2ConfiguratorEarly.dll` 82916A33 (were FB7300C1, 170B36FE; backup `Documents\Mod Backups\DS2 2026-12-31 before keyboard prompts`). NOT PLAYED. All tests pass outside the game (`runkeys` and `runprompts` are new).
+
+- **Button Prompts** (System page): Automatic (what he used last), Controller, Keyboard and Mouse. The game's prompts name buttons by letters of its fonts. `keycaps.*` adds 118 keys and mouse buttons as letters to every font as it is loaded, in memory, made from the game's own metal plates, arrow yellow and letters; only the outline of the mouse is drawn by us. The Early DLL does it, because fonts load before the first frame. `prompts.*` puts them in the place of the buttons at the nine places where text is measured or drawn, by his own bindings. In a menu the same button is another key; the game's own prompt lines and whether the world takes his buttons tell which.
+- If a font did not get its keys, the prompts stay the controller's, and the log says why. Names on keys (Shift, Enter) are English in every language.
+- **Hands and weapons in first person:** higher, blades point up (`First Person Weapon Angle`, 65 degrees, in place of `First Person Weapon Tilt`, whose saved value no longer counts); wrists no longer twist thin (`BendSkin`).
+- **Screen Shake** (a slider, 0% as it comes) in first person: the game shakes the view for heavy things nearby. That this was the earthquake by the boat is likely, not proven.
+- **V held + mouse wheel:** the game does not see the wheel meanwhile.
+
+## The same switches, for the normal game too, December 31, 2026, later
+
+INSTALLED as `DS2Configurator.dll` FB7300C1, `Early\DS2ConfiguratorEarly.dll` 170B36FE (were FEA76A43, DF0C70E7; backup `Documents\Mod Backups\DS2 2026-12-31 before crouching in the normal game`). NOT PLAYED, not committed. All tests pass outside the game.
+
+- Swimming, Crouching, Crouch Key and Real Jumping are on the **System page** now. Crouching and Real Jumping work in the normal game and in campaigns, Swimming in campaigns only, and its help line says so.
+- What the next section says of the Campaigns page and "only in a custom campaign" was true before.
+
+## Swimming, crouching and jumping switches, December 31, 2026
+
+INSTALLED as `DS2Configurator.dll` FEA76A43, `Early\DS2ConfiguratorEarly.dll` DF0C70E7 (were 6368F8F3, 2A759ABE; backup `Documents\Mod Backups\DS2 2026-12-31 before crouching and jumping`). NOT PLAYED, not committed. All tests pass outside the game.
+
+- **Campaigns page:** Swimming, Crouching, Crouch Key, Real Jumping (same names in the settings file; `Crouch Key` starts as Left Ctrl). They only do something in a custom campaign: `DS2Campaigns.dll` does the work and asks `DS2Configurator_Moves(int* key)` (1 swim, 2 crouch, 4 jump, 8 our menu has the keyboard).
+- **First person while crouching:** `DS2Configurator_Crouches(float meters)` says once a frame how far his head is down. The eyes go down by that, and how tall he stands is not learned anew meanwhile (`Crouched` in `firstperson.cpp`; `armtest`).
+- **Jump Without Running** (Hotkeys page) is still for the normal game. In a campaign Real Jumping goes first.
+
+## MP bar, mouse pointer, swimming, December 30, 2026, after that
+
+INSTALLED as `DS2Configurator.dll` 6368F8F3, `Early\DS2ConfiguratorEarly.dll` 2A759ABE (were 214234CE, 3AFAA6FB; backup `Documents\Mod Backups\DS2 2026-12-30 before swimming`). Not committed. All tests pass outside the game. `runui` failed once (8 checks, the first about letting go of the view key) and passed the next 13 times and more with the same files; it goes by the real clock, the cause is not proven. `runui.ps1` ends with 0 even when checks fail: read its lines.
+
+- **MP bar:** the menu still draws it, but asks the game every frame where its two bars are and how solid (`hud.cpp`), so it comes and goes with HP and stamina. Its place goes by `MP Bar Above Stamina`.
+- **Mouse pointer during play:** it is hidden again whenever the game is being played and no page is open (`window.cpp`; `tests/window_test.cpp`).
+- **Swimming:** the export `DS2Configurator_Swims(int on, float eyes)`, called by the campaign mod: his arms are left alone, the eyes go with his head.
+
+## Bars, jump, zoom, December 30, 2026, last
+
+INSTALLED as `DS2Configurator.dll` 214234CE, `Early\DS2ConfiguratorEarly.dll` 3AFAA6FB (were 5205A410, 714093F5; backup `Documents\Mod Backups\DS2 2026-12-30 before hands on the wheel`). NOT PLAYED, not committed. All tests pass outside the game.
+
+- **Order of the bars:** HP, MP, stamina, evenly spaced. HUD page, `MP Above Stamina` (settings file `MP Bar Above Stamina`), on by default. The small prong over the bar is gone.
+- **Jump:** Hotkeys page, `Jump Without Running`, on by default: the jump button jumps from standing or walking. It is the game's running jump; how that looks from standing only the game can show.
+- **V held + mouse wheel** in third person: camera distance, up is nearer, 0.5 to 10 m, a tenth a notch, kept as `Distance`. A tap (under half a second) switches the view, as it is let go of. The game gets no wheel meanwhile (`Window::TakeWheel`).
+- **`DS2Configurator_ShipView(on, &wheel)`** is asked by the campaigns once a frame at a ship's wheel: the mouse wheel is the ship's, the answer is 1 in first person, and his arms are left to the game (`FirstPerson::HandsTaken`), so that they stay on the wheel.
+
+## MP bar, December 30, 2026, late
+
+INSTALLED as `DS2Configurator.dll` 5205A410 (D2ACC6DE before the yellow part was put right, which is not committed); the Early DLL is unchanged. NOT PLAYED. All tests pass outside the game (`runmana`, `runhud`, `runui`, `runreal`, `runwin`, `runarm`). Committed and pushed; the user began testing it the same evening. Backup: `Documents\Mod Backups\DS2 2026-12-30 before the MP bar`.
 
 - **The switch:** HUD page, `MP Bar` (settings file `MP Bar`), off by default.
 - **How (`mana.cpp`, its head has every offset):** the game still does the casting. Four of its functions are asked first: a cast begins, the spell leaves the hand, castings left, castings given back. MP are paid when the spell leaves the hand. Herbs give the game's own percentages (35, 50, 70), a bonfire all. Every other thing that restores castings does it too.
 - **Castings follow the MP** (half the MP, half of each spell's castings). They are what the game saves, so MP survive a restart without a file of ours, to within half a casting of the spell with the most. No spell attuned: full after a restart.
 - **How much:** 60 at attunement 1, 110 at 10, 190 at 20, 320 at 40, 420 at 60, 560 at 99, times what rings and hoods give for castings. Costs: `PRICES`, all 106 spells. `runmana.ps1 -Spells <list>` checks them against castings read from the player's own files; that list stays out of git. A hex that also takes souls still does.
-- **The bar (`ManaBar` in `menu.cpp`):** the stamina bar's own pieces from `FE_HPgage_01`, the places and masks of the game's layout, the green part turned blue as it is read. Length, yellow part and its wait go by the game's own numbers for stamina. It goes with HUD Scale, Edge Margin and the layout of Health & Stamina. Status effects and the two small icons move one bar lower.
+- **The bar (`ManaBar` in `menu.cpp`):** the stamina bar's own pieces from `FE_HPgage_01`, the places and masks of the game's layout, the green part turned blue as it is read. Its length goes by the game's own numbers for stamina, the yellow part by those for health (`611A0`: it waits 40 steps, then .007 a step), and **every** cast leaves one. It went by stamina's before, which leaves none for less than .015 of the bar: a Soul Arrow is .004, so the user saw nothing. A cast takes its MP at once, as a blow takes health. It goes with HUD Scale, Edge Margin and the layout of Health & Stamina. Status effects and the two small icons move one bar lower.
 - **Not known:** how it looks over the real HUD in motion (its slide in and out goes by a clock beside the game's), and whether every spell pays once: one cast that leaves the hand several times would pay each time, as it would have used a casting each time. The log (`mana:` lines) shows each payment.
 - The number by the spell icon is how many casts the MP allow (at most 99). The attunement menu still shows castings.
 ## State, December 29, 2026 (start here)

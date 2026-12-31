@@ -5,6 +5,7 @@
 #include "window.h"
 #include "controls.h"
 #include "mana.h"
+#include "prompts.h"
 DWORD64 AOBScan(DWORD64,DWORD64,const BYTE*,const BYTE*,size_t);
 DWORD64 ResolveRIP(DWORD64,int,int);
 bool IsValidPointer(void*,size_t);
@@ -126,6 +127,11 @@ bool  doubleClickFix   = false;
 bool  reticle          = false;
 float reticleSize      = 1.0f;
 bool  spellMana        = false;
+bool  manaSecond       = true;
+bool  jumpAnytime      = true;
+bool  swimming = true, crouching = true, realJumping = true;
+bool  crouchCamera = true;                       // the third-person camera comes down with him
+int   crouchKey        = VK_LCONTROL;
 float followRate      = 0.150f;
 bool disableAutoRotation = false;
 bool cutsceneLetterboxing = true;
@@ -207,24 +213,26 @@ float firstPersonArmRaise   = 0.24f;
 float firstPersonArmForward = 0.15f;
 float firstPersonArmFollow  = 0.8f;
 float firstPersonLookDownLean = 0.14f;
-float firstPersonHandDrop = 0.24f;
+float firstPersonHandRest = 0.18f;      // under his eyes, meters; "Hand Drop" in older files had them at 0.24, nearly out of the picture
 float firstPersonWristBend = 25.0f;
 float firstPersonHeadBob = 0.25f;
 float firstPersonSway = 1.0f;
 float firstPersonSmoothing = 1.0f;
+float firstPersonShake = 0.0f;                  // of the game's own shaking of the view
 bool  firstPersonLateFix = true;
 // The hands and weapon alone: their own field of view (radians; below zero, the
 // camera's), and where they are held (meters from where they rest).
 float viewmodelFOV = -1.0f;
 float viewmodelRight = 0.0f, viewmodelUp = 0.0f, viewmodelForward = 0.0f;
 float dualWieldSpacing = 0.58f;                 // between the hands, meters
-float weaponTilt = 40.0f;                       // a weapon at rest points at least this far up, degrees
+float weaponTilt = 65.0f;                       // a weapon at rest points at least this far up, degrees
 float dualWieldAngle = 8.0f;                    // each weapon outward, degrees
 // The HUD: its size, how much of its distance to the screen's edges it keeps, and
 // where each element was dragged to (1280 x 720 units from its usual place).
 float hudScale = 1.0f, hudMargin = 1.0f, hudX[6] = {}, hudY[6] = {};
 int   menuKey = VK_OEM_3;                       // ` on a US keyboard
 int   kickKey = 'C', hotkey[8] = { '1', '2', '3', '4', '5', '6', '7', '8' }, hotkeyItem[8] = {};
+int   buttonPrompts = 0;                        // 0 what he used last, 1 the controller's buttons, 2 his keys
 int   keyboardPreset = 0, keyboardBefore = 0, keyboardVersion = 1, keyboardSense = 10;
 
 // The camera's yaw, in radians, at +0x6CC of the camera ORIENTATION object.
@@ -297,6 +305,50 @@ static ULONGLONG g_changedAt = 0;
 static volatile LONGLONG g_menuReads = 0;
 void MenuReadsKeys() { InterlockedExchange64(&g_menuReads, (LONGLONG)GetTickCount64()); }
 
+// ---- the view key ----------------------------------------------------------------
+static volatile LONGLONG g_shipAt = 0;          // the campaigns' boat camera is on: the wheel is its
+void ViewKey(bool down, bool mine) {
+    static bool was = false, ready = false, turned = false; static ULONGLONG at = 0; static long wheel = 0;
+    if (!mine) { was = ready = false; return; }
+    const ULONGLONG now = GetTickCount64(); if (!down) ready = true;
+    if (!ready) return;                         // it went down for something else
+    if (down) {
+        if (!was) { at = now; turned = false; wheel = Window::Wheel(); }
+        Window::TakeWheel();                    // the game's own use of the wheel, the next spell or item, waits
+        const long w = Window::Wheel(), by = w - wheel; wheel = w;
+        if (by) turned = true;
+        if (by < 0 && firstPersonActive && now - (ULONGLONG)g_shipAt > 300) { firstPersonActive = false; Log("first person: off (wheel)"); }      // out of his head: the third person, as far away as it was
+        else if (by && !firstPersonActive && now - (ULONGLONG)g_shipAt > 300) {
+            // a tenth of the way with each notch, up is nearer; the menu's own limits
+            const float to = cameraDistance * powf(1.1f, -by / 120.0f);
+            cameraDistance = floorf(max(0.5f, min(10.0f, to)) * 100 + 0.5f) / 100; SettingChanged("Distance");
+        }
+    } else if (was) {
+        if (turned) Log("camera: %.2f m away (wheel)", cameraDistance);
+        else if (now - at < 500) { firstPersonActive = !firstPersonActive; Log("first person: %s", firstPersonActive ? "ON" : "off"); }
+    }
+    was = down;
+}
+// For the campaigns' boat camera (DS2Campaigns.dll), which finds it by this name: once a
+// frame with 1 while the player steers. The wheel is then the boat's; *wheel is all it has
+// turned, 120 a notch. The answer: 1 in first person, where the view is not the boat's.
+extern "C" __declspec(dllexport) int DS2Configurator_ShipView(int on, int* wheel) {
+    const bool first = firstPersonActive; InterlockedExchange64(&g_shipAt, on ? (LONGLONG)GetTickCount64() : 0);
+    if (on) Window::TakeWheel();
+    FirstPerson::HandsTaken(on != 0);
+    if (wheel) *wheel = (int)Window::Wheel();
+    return first;
+}
+
+// The same for who swims: once a frame, 1 while he does, and how far his eyes are over his feet.
+extern "C" __declspec(dllexport) void DS2Configurator_Swims(int on, float eyes) { FirstPerson::Swims(on != 0, eyes); }
+
+// What the player may do in a custom campaign: 1 swim, 2 crouch, 4 really jump; 8 while a
+// menu of ours has the keyboard; 16 the third-person camera stays up when he crouches. *key is the one he crouches with.
+extern "C" __declspec(dllexport) int DS2Configurator_Moves(int* key) { if (key) *key = crouchKey; return (swimming ? 1 : 0) | (crouching ? 2 : 0) | (realJumping ? 4 : 0) | (MenuTakesKeys() ? 8 : 0) | (crouchCamera ? 0 : 16); }
+// Once a frame while he crouches, how far his head is lower than it was, meters; 0 when he stands.
+extern "C" __declspec(dllexport) void DS2Configurator_Crouches(float lowered) { FirstPerson::Crouches(lowered); }
+
 // Every key of the file. `flipped`: the file says the opposite of the variable.
 static const struct { const char* key; float* number; bool* flag; bool flipped; int* vk; int* whole; } SAVED[] = {
     { "Borderless", nullptr, &borderlessWindow }, { "Double Click Fix", nullptr, &doubleClickFix },
@@ -304,10 +356,11 @@ static const struct { const char* key; float* number; bool* flag; bool flipped; 
     { "Camera Auto Rotation", nullptr, &disableAutoRotation, true }, { "Cutscene Letterboxing", nullptr, &cutsceneLetterboxing },
     { "First Person View", nullptr, &firstPersonView }, { "Log", nullptr, &enableLog }, { "First Person Probe", nullptr, &firstPersonProbe },
     { "First Person Arm Follow", &firstPersonArmFollow }, { "First Person Look Down Lean", &firstPersonLookDownLean }, { "First Person Wrist Bend", &firstPersonWristBend },
-    { "First Person Head Bob", &firstPersonHeadBob }, { "First Person Sway", &firstPersonSway }, { "First Person Smoothing", &firstPersonSmoothing },
+    { "First Person Head Bob", &firstPersonHeadBob }, { "First Person Sway", &firstPersonSway }, { "First Person Smoothing", &firstPersonSmoothing }, { "First Person Screen Shake", &firstPersonShake },
     { "First Person Viewmodel FOV", &viewmodelFOV }, { "First Person Hands Right", &viewmodelRight }, { "First Person Hands Up", &viewmodelUp }, { "First Person Hands Forward", &viewmodelForward },
-    { "First Person Dual Wield Spacing", &dualWieldSpacing }, { "First Person Dual Wield Angle", &dualWieldAngle }, { "First Person Weapon Tilt", &weaponTilt },
-    { "Reticle", nullptr, &reticle }, { "Reticle Size", &reticleSize }, { "MP Bar", nullptr, &spellMana },
+    { "First Person Dual Wield Spacing", &dualWieldSpacing }, { "First Person Dual Wield Angle", &dualWieldAngle }, { "First Person Weapon Angle", &weaponTilt },
+    { "Reticle", nullptr, &reticle }, { "Reticle Size", &reticleSize }, { "MP Bar", nullptr, &spellMana }, { "MP Bar Above Stamina", nullptr, &manaSecond }, { "Jump Without Running", nullptr, &jumpAnytime },
+    { "Swimming", nullptr, &swimming }, { "Crouching", nullptr, &crouching }, { "Crouch Lowers Camera", nullptr, &crouchCamera }, { "Real Jumping", nullptr, &realJumping }, { "Crouch Key", nullptr, nullptr, false, &crouchKey }, { "Button Prompts", nullptr, nullptr, false, nullptr, &buttonPrompts },
     { "HUD Scale", &hudScale }, { "HUD Edge Margin", &hudMargin },
     { "HUD Health X", &hudX[0] }, { "HUD Health Y", &hudY[0] },
     { "HUD Status Effects X", &hudX[1] }, { "HUD Status Effects Y", &hudY[1] },
@@ -331,7 +384,7 @@ static const struct { const char* key; float* number; bool* flag; bool flipped; 
     { "First Person Facing Offset", &firstPersonOffset }, { "First Person Request Offset", &firstPersonRequestOffset },
     { "First Person Distance", &firstPersonDistance }, { "First Person Height", &firstPersonHeight }, { "First Person Eye Bias", &firstPersonEyeBias },
     { "First Person Eye Push", &firstPersonEyePush }, { "First Person Follow Rate", &firstPersonFollowRate }, { "First Person Action Gap", &firstPersonActionGap },
-    { "First Person Arm Raise", &firstPersonArmRaise }, { "First Person Arm Forward", &firstPersonArmForward }, { "First Person Hand Drop", &firstPersonHandDrop },
+    { "First Person Arm Raise", &firstPersonArmRaise }, { "First Person Arm Forward", &firstPersonArmForward }, { "First Person Hand Rest", &firstPersonHandRest },
     { "First Person Hide Parts", nullptr, nullptr, false, nullptr, &firstPersonHideParts }, { "First Person Action Hold", nullptr, nullptr, false, nullptr, &firstPersonActionHold } };
 
 void SettingChanged(const char* key) {
@@ -499,7 +552,7 @@ void UpdateCamera() {
     // inside is entirely back-facing, so with backface culling the head
     // should simply not draw - no model surgery needed. If it does draw,
     // raising the height a little lifts the eye clear of it.
-    float useDistance = cameraDistance;
+    float useDistance = FirstPerson::ThirdPersonDistance(firstPersonActive ? 0.0f : cameraDistance);
     if (firstPersonActive) {
         useDistance = firstPersonDistance;
         // With the head camera live the eyes are placed after the camera update,
@@ -567,7 +620,8 @@ static void ApplyFirstPerson() {
     SetHideHead(on && firstPersonHideHead);
     SetActionYield(firstPersonActionGap, firstPersonActionHold);
     SetArms(firstPersonArmRaise, firstPersonArmForward, firstPersonArmFollow, firstPersonLookDownLean);
-    SetHands(firstPersonHandDrop, firstPersonWristBend);
+    SetHands(firstPersonHandRest, firstPersonWristBend);
+    SetShake(firstPersonShake);
     SetDualWield(dualWieldSpacing, dualWieldAngle);
     SetWeaponTilt(weaponTilt);
     SetViewmodel(viewmodelFOV, viewmodelRight, viewmodelUp, viewmodelForward);
@@ -595,15 +649,13 @@ DWORD WINAPI MonitorThreadProc(LPVOID lpParam) {
     Window::Install(baseAddress, &Log);
     Controls::Install(baseAddress, &Log);
     Mana::Install(baseAddress, &Log);
+    Prompts::Install(baseAddress, &Log);
     firstPersonActive = firstPersonView;
     ApplyFirstPerson();
     while (threadRunning) {
-        // The V key toggles first person. Edge triggered - the key has to be
-        // released and pressed again - so holding it does not flicker the
-        // camera every 50 ms. GetAsyncKeyState is read, never written, so the
+        // The view key, see ViewKey. GetAsyncKeyState is read, never written, so the
         // game's own input is untouched.
         {
-            static bool wasDown = false;
             // Only when the game is the window you are actually typing into -
             // otherwise pressing V in a browser or an editor would flip the
             // camera behind your back.
@@ -616,14 +668,7 @@ DWORD WINAPI MonitorThreadProc(LPVOID lpParam) {
             }
             // While the loader draws the menu, the menu reads this key: the loader
             // keeps it from GetAsyncKeyState when it holds the keyboard.
-            if (GetTickCount64() - (ULONGLONG)g_menuReads < 500) active = false;
-            bool down = active &&
-                        (GetAsyncKeyState(firstPersonToggleKey) & 0x8000) != 0;
-            if (down && !wasDown) {
-                firstPersonActive = !firstPersonActive;
-                Log("first person: %s (V)", firstPersonActive ? "ON" : "off");
-            }
-            wasDown = down;
+            if (GetTickCount64() - (ULONGLONG)g_menuReads >= 500) ViewKey((GetAsyncKeyState(firstPersonToggleKey) & 0x8000) != 0, active);
         }
         // Before UpdateCamera, so a V press hands Height back in the same tick.
         FirstPerson::SetHeadCamera(firstPersonActive && firstPersonHeadCamera, firstPersonEyeBias);
@@ -634,6 +679,7 @@ DWORD WINAPI MonitorThreadProc(LPVOID lpParam) {
         Window::Poll();
         Controls::Poll();
         Mana::Poll();
+        Prompts::Poll();
         Sleep(50);
     }
     return 0;
@@ -675,7 +721,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         FirstPerson::Shutdown();
         Mana::Remove();                 // before the HUD: it is called from there
         Hud::Remove();
-        Window::Remove(); Controls::Remove();
+        Window::Remove(); Prompts::Remove(); Controls::Remove();
         break;
     }
     return TRUE;

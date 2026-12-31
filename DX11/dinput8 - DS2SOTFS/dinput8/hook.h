@@ -24,5 +24,22 @@ inline bool Put(Patch& p, unsigned long long at, const BYTE* is, int n, void* ou
     p.at = f; return true;
 }
 inline void Take(Patch& p) { if (p.at) { Write(p.at, p.was, p.n); p.at = nullptr; } }
+// One call of the game's, led to `ours` instead of `target`: five bytes, so the way there
+// is a jump in `room`, which RoomNear puts within reach of it.
+inline bool PutCall(Patch& p, unsigned long long at, unsigned long long target, void* ours, BYTE* room) {
+    BYTE* const f = (BYTE*)at;
+    __try { if (f[0] != 0xE8 || at + 5 + *(int*)(f + 1) != target) return false; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    const long long far_ = (long long)room - (long long)(at + 5); if (!room || far_ != (int)far_) return false;
+    const BYTE jump[6] = { 0xFF, 0x25, 0, 0, 0, 0 }; const unsigned long long to = (unsigned long long)ours; memcpy(room, jump, 6); memcpy(room + 6, &to, 8); FlushInstructionCache(GetCurrentProcess(), room, 14);
+    BYTE over[5] = { 0xE8 }; const int by = (int)far_; memcpy(over + 1, &by, 4); p.n = 5; memcpy(p.was, f, 5); if (!Write(f, over, 5)) return false;
+    p.at = f; return true;
+}
+inline BYTE* RoomNear(unsigned long long at) {
+    SYSTEM_INFO si; GetSystemInfo(&si); const unsigned long long step = si.dwAllocationGranularity, from = at / step * step;
+    for (unsigned long long d = step; d < 0x70000000ull; d += step) for (int up = 0; up < 2; up++) {
+        if (!up && d >= from) continue;
+        if (void* const r = VirtualAlloc((void*)(up ? from + d : from - d), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)) return (BYTE*)r; }
+    return nullptr;
+}
 inline BYTE* Room() { return (BYTE*)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE); }
 }

@@ -22,13 +22,22 @@
 // layout gives some roots an offset of their own (the equipped items: 15, -5), so
 // ours is multiplied onto what the game had there, never onto our own result.
 //
-// The black bars of a cutscene are such a scene too, FeDemoTalk (its text is
-// another picture of it). The bars are the picture with id 7 under its root; that
-// one picture gets a table of its own, whose update draws it far off the screen
-// while the bars are switched off.
-//     picture + 0x28   the next one under the same root (root + 0x38: the first)
-//     picture + 0x48   its layout record, the id first
-//     table   + 0x168  update(picture, time, what changed, matrix)
+// What is under a root is built from the layout by 0xB50F20:
+//     sprite (0x11DE318): a timeline, with places under it, each over a stretch of it
+//     place  (0x11DDFA8): puts one thing there, a sprite or a shape. Its keys move and
+//                         fade that: how a bar comes and goes is in them
+//     shape  (0x11DEA18): pictures on one sheet
+//     any    + 0x28    the next one beside it
+//     root, sprite, place + 0x38   the first one under it
+//     sprite, place + 0x48         the layout's record, the id first (a place's: of what it holds)
+//     shape  + 0x40    the same
+//     place  + 0x50    the key it is at, 0 while it is not there; + 0x60 its matrix, + 0x98 how solid it is, 0 to 255
+//     table  + 0x168   update(it, time, what changed, matrix)
+// A place that does nothing is left out and what it holds put right under the sprite.
+//
+// The black bars of a cutscene are such a scene too, FeDemoTalk (its text is a scene
+// of its own). They are shape 7, in sprite 9 under the root; that sprite gets a table of
+// its own, whose update draws it far off the screen while the bars are switched off.
 #include "hud.h"
 #include "hook.h"
 #include "settings.h"
@@ -40,7 +49,7 @@ namespace {
 
 typedef unsigned long long U64;
 const U64 CREATE = 0x505C50, UPDATE = 0xB508E0;
-const U64 PICTURE_TABLE = 0x11DE318; const int BARS_ID = 7, BARS = COUNT;
+const U64 SPRITE_TABLE = 0x11DE318, PLACE_TABLE = 0x11DDFA8, SHAPE_TABLE = 0x11DEA18; const int BARS_IN = 9, BARS_ID = 7, BARS = COUNT;
 const BYTE CREATE_IS[18] = { 0x48,0x89,0x5C,0x24,0x08, 0x57, 0x48,0x83,0xEC,0x30, 0x41,0x8B,0xC1, 0x44,0x8B,0x4C,0x24,0x68 };
 const BYTE UPDATE_IS[14] = { 0x48,0x83,0xEC,0x58, 0xF3,0x0F,0x58,0x49,0x3C, 0xF3,0x0F,0x10,0x41,0x38 };
 const U64 ROOT_TABLE = 0x11DE158;
@@ -113,11 +122,30 @@ BYTE* RootOf(const Seen& s, BYTE* control) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
 }
 
-// ---- the bars ----
+// ---- what lies under a root ----
 typedef U64(*PictureFn)(BYTE*, float, int, float*);
 const int SLOTS = 96;
-void* g_barsTable[SLOTS + 1] = {};      // the class record in front of the table comes along
+void* g_barsTable[SLOTS + 1] = {}, *g_lowTable[SLOTS + 1] = {};      // the class record in front of the table comes along
 PictureFn g_picture = nullptr;
+bool IsSprite(BYTE* p) { void** const t = *(void***)p; return t == (void**)(g_exe + SPRITE_TABLE) || t == g_barsTable + 1 || t == g_lowTable + 1; }
+bool IsShape(BYTE* p) { return *(U64*)p == g_exe + SHAPE_TABLE; }
+int IdOf(BYTE* p, int at) { const unsigned short* const record = *(const unsigned short**)(p + at); return record ? *record : -1; }
+// Sprite or shape `id` right under `p`, in its place or without one.
+BYTE* Under(BYTE* p, bool shape, int id, BYTE** place = nullptr) {
+    int left = 64; if (p) for (BYTE* c = *(BYTE**)(p + 0x38); c && left; c = *(BYTE**)(c + 0x28), --left) {
+        const bool in = *(U64*)c == g_exe + PLACE_TABLE; BYTE* const is = in ? *(BYTE**)(c + 0x38) : c;
+        if (!is || !(shape ? IsShape(is) : IsSprite(is)) || IdOf(is, shape ? 0x40 : 0x48) != id) continue;
+        if (place) *place = in ? c : nullptr; return is;
+    }
+    return nullptr;
+}
+bool Take(BYTE* sprite, void** ours, PictureFn with) {
+    void** const table = (void**)(g_exe + SPRITE_TABLE); if (*(void***)sprite != table) return false;
+    if (!ours[1]) { memcpy(ours, table - 1, sizeof g_lowTable); g_picture = (PictureFn)table[0x168 / 8]; ours[1 + 0x168 / 8] = (void*)with; }
+    *(void***)sprite = ours + 1; return true;
+}
+
+// ---- the bars of a cutscene ----
 volatile LONG g_barsHidden = 0, g_barsShown = 0, g_barsFound = 0;
 U64 OnBars(BYTE* picture, float dt, int changed, float* matrix) {
     static bool was = true; static BYTE* last = nullptr; const bool show = cutsceneLetterboxing;
@@ -126,24 +154,60 @@ U64 OnBars(BYTE* picture, float dt, int changed, float* matrix) {
     alignas(16) float m[16]; memcpy(m, matrix, 48); m[7] += 20000; InterlockedIncrement(&g_barsHidden);
     return g_picture(picture, dt, changed, m);
 }
-void Bars(BYTE* root) {
-    void** const table = (void**)(g_exe + PICTURE_TABLE); int left = 64;
-    for (BYTE* p = *(BYTE**)(root + 0x38); p && left; p = *(BYTE**)(p + 0x28), --left) {
-        if (*(void***)p != table) continue;
-        const unsigned short* const record = *(const unsigned short**)(p + 0x48); if (!record || *record != BARS_ID) continue;
-        if (!g_barsTable[1]) { memcpy(g_barsTable, table - 1, sizeof g_barsTable); g_picture = (PictureFn)table[0x168 / 8]; g_barsTable[1 + 0x168 / 8] = (void*)&OnBars; }
-        *(void***)p = g_barsTable + 1; InterlockedIncrement(&g_barsFound);
+void Bars(BYTE* root) { BYTE* const p = Under(root, false, BARS_IN); if (p && Under(p, true, BARS_ID) && Take(p, g_barsTable, &OnBars)) InterlockedIncrement(&g_barsFound); }
+
+// ---- health and stamina ----
+// Under the root of their scene lies sprite 46, whose timeline brings both bars in and takes them away: it
+// moves and fades the place of sprite 45, which holds the pieces of both. These five are stamina's: frame,
+// what is empty, what was just lost, what is left, and its end. Everything a sprite holds, masks too, goes
+// by its matrix.
+const int BARS_OUTER = 46, BARS_INNER = 45, STAMINA[5] = { 11, 17, 21, 24, 33 };
+volatile LONG g_lowFound = 0, g_lowMissing = 0;
+bool Lower() { return spellMana && manaSecond; }
+U64 OnStamina(BYTE* picture, float dt, int changed, float* matrix) {
+    static BYTE* seen[8] = {}; static bool was[8] = {}; const bool low = Lower(); int at = 0; while (at < 7 && seen[at] != picture && seen[at]) ++at;
+    if (seen[at] != picture || was[at] != low) { seen[at] = picture; was[at] = low; changed |= 7; }
+    if (!low || !matrix) return g_picture(picture, dt, changed, matrix);
+    alignas(16) float m[16]; memcpy(m, matrix, 48); m[3] += m[1] * MANA_BAR; m[7] += m[5] * MANA_BAR; return g_picture(picture, dt, changed, m);
+}
+// What holds the bars on the left is one picture of shape 37, down to a prong under stamina. There is to
+// be one under the lowest bar only, so with an MP bar the picture ends above it (119 of its sheet, not
+// 128) and the menu draws the rest (ManaBar). + 0x50 of a shape: where its pictures are, + 0x58: what of
+// the sheet they show, both left, top, right, bottom; it draws from these two every frame.
+const int HOLDER = 37; volatile LONG g_heldFound = 0;
+void Holder(BYTE* inner) {
+    BYTE* const p = Under(inner, true, HOLDER); if (!p) return; const int n = (*(const unsigned short**)(p + 0x40))[1]; float* const at = *(float**)(p + 0x50), *const on = *(float**)(p + 0x58); if (!at || !on) return;
+    for (int i = 0; i < n && i < 8; ++i) { float* const a = at + 4 * i, *const o = on + 4 * i; if (o[0] != 0 || o[1] != 84 || a[1] != 84 || (o[3] != 128 && o[3] != 119)) continue;
+        const float to = spellMana ? 119.f : 128.f; if (o[3] != to) { a[3] = o[3] = to; InterlockedIncrement(&g_heldFound); } return; }
+}
+BYTE* BarsIn(BYTE* root, BYTE** place = nullptr) { BYTE* const outer = Under(root, false, BARS_OUTER); return Under(outer ? outer : root, false, BARS_INNER, place); }
+void Stamina(BYTE* root) {
+    if (!spellMana && !g_lowFound && !g_heldFound) return;
+    BYTE* const inner = BarsIn(root); if (!inner) { if (*(BYTE**)(root + 0x38) && Lower()) g_lowMissing = 1; return; }
+    Holder(inner); if (!Lower() && !g_lowFound) return;
+    for (const int id : STAMINA) { BYTE* const p = Under(inner, false, id); if (p && Take(p, g_lowTable, &OnStamina)) InterlockedIncrement(&g_lowFound); }
+}
+// Where the game has the two bars right now on their way in or out, and how solid: for the MP bar, which goes along.
+// Read after the game's own update, so it is what this frame shows. Both in one piece: the menu draws on another thread.
+struct Way { float x, alpha; }; volatile LONG64 g_way = 0;
+void Along(BYTE* root, bool shown) {
+    Way w = {}; BYTE* place = nullptr;
+    if (shown && BarsIn(root, &place)) {
+        const float* const r = (const float*)(root + 0x50);
+        if (!place) w.alpha = 1;
+        else if (*(BYTE**)(place + 0x50) && r[0]) { w.x = (*(float*)(place + 0x6C) - r[3]) / r[0]; w.alpha = place[0x98] / 255.f; }
     }
+    LONG64 as; memcpy(&as, &w, 8); InterlockedExchange64(&g_way, as);
 }
 
 const U64 HEALTH_TABLE = 0x10FAB70;
-void Move(BYTE* control, float dt) {
+BYTE* Move(BYTE* control, float dt, bool& shown) {        // the root of the two bars, if this is them
     for (Seen& s : g_seen) {
         if (!s.owner) continue;
         BYTE* const root = RootOf(s, control); if (!root) continue;
-        if (s.element == BARS) { Bars(root); return; }
+        if (s.element == BARS) { Bars(root); return nullptr; }
         if ((s.element == HEALTH || s.element == EQUIPMENT || s.element == SOULS) && *(int*)(*(BYTE**)(s.owner + 8) + 0x18) <= 0 && root[0x88]) g_shownMs = (LONG64)GetTickCount64();
-        if (s.table == HEALTH_TABLE) { if (*(int*)(*(BYTE**)(s.owner + 8) + 0x18) <= 0 && root[0x88]) g_barsMs = (LONG64)GetTickCount64(); if (auto* const with = g_with) with(dt); }
+        if (s.table == HEALTH_TABLE) { shown = *(int*)(*(BYTE**)(s.owner + 8) + 0x18) <= 0 && root[0x88]; if (shown) g_barsMs = (LONG64)GetTickCount64(); if (auto* const with = g_with) with(dt); Stamina(root); }
         float* const m = (float*)(root + 0x50);
         if (root != s.root || memcmp(m, s.mine, 48)) { memcpy(s.base, m, 48); s.root = root; g_anchor[s.element] = root[0x31] | 0x100; }
         float k, x, y, to[12]; Placed(s.element, k, x, y); if (spellMana && s.element == HEALTH && s.table != HEALTH_TABLE) y += MANA_BAR * k;
@@ -151,8 +215,9 @@ void Move(BYTE* control, float dt) {
         to[3] += x; to[7] += y;
         if (memcmp(to, m, 48)) { memcpy(m, to, 48); root[0x30] |= 7; InterlockedIncrement(&g_writes); }
         memcpy(s.mine, to, 48); InterlockedIncrement(&g_updates);
-        return;
+        return s.table == HEALTH_TABLE ? root : nullptr;
     }
+    return nullptr;
 }
 
 U64 OnCreate(BYTE* owner, void* a, void* b, unsigned id, unsigned anchor, int order) {
@@ -160,8 +225,10 @@ U64 OnCreate(BYTE* owner, void* a, void* b, unsigned id, unsigned anchor, int or
     return g_create(owner, a, b, id, anchor, order);
 }
 void OnUpdate(BYTE* control, float dt) {
-    __try { Move(control, dt); } __except (EXCEPTION_EXECUTE_HANDLER) { InterlockedIncrement(&g_faults); }
+    BYTE* bars = nullptr; bool shown = false;
+    __try { bars = Move(control, dt, shown); } __except (EXCEPTION_EXECUTE_HANDLER) { InterlockedIncrement(&g_faults); }
     g_update(control, dt);
+    if (bars && spellMana) __try { Along(bars, shown); } __except (EXCEPTION_EXECUTE_HANDLER) { InterlockedIncrement(&g_faults); }
 }
 
 Hooks::Patch g_patch[2] = {};
@@ -215,6 +282,10 @@ bool InCreatorsBox() {
 }
 bool Shown() { return g_shownMs && GetTickCount64() - (ULONGLONG)g_shownMs <= 150; }
 bool BarsShown() { return g_barsMs && GetTickCount64() - (ULONGLONG)g_barsMs <= 100; }
+bool BarsAt(float& x, float& alpha) {
+    const LONG64 as = g_way; Way w; memcpy(&w, &as, 8); x = w.x; alpha = w.alpha; return BarsShown() && alpha > 0;
+}
+bool StaminaLow() { return Lower() && g_lowFound; }
 void OnBars(void (*with)(float)) { g_with = with; }
 void Remove() { for (Hooks::Patch& p : g_patch) Hooks::Take(p); }
 
@@ -224,6 +295,8 @@ void Poll() {
     if (!g_log || now - at < 5000) return; at = now;
     for (int i = 0; i < COUNT; i++) if (g_anchor[i] && was[i] != g_anchor[i]) { was[i] = g_anchor[i]; g_log("hud: %s placed (made %ld times, anchor %02lX)", ELEMENTS[i].name, g_found[i], g_anchor[i] & 0xFF); }
     static LONG bars = 0; if (bars != g_barsHidden + g_barsShown) { bars = g_barsHidden + g_barsShown; g_log("letterbox: found %ld times, hidden %ld updates, shown %ld", g_barsFound, g_barsHidden, g_barsShown); }
+    static LONG low = 0; if (low != g_lowFound) { low = g_lowFound; g_log("hud: the MP bar is above stamina, %ld pieces of it moved", low); }
+    static bool told = false; if (g_lowMissing && !g_lowFound && !told) { told = true; g_log("hud: the pieces of the stamina bar are not where they should be - it stays, under the MP bar"); }
     if (g_writes != wrote) { wrote = g_writes; g_log("hud: scale %.2f, margin %.2f | %ld moves in %ld updates, %ld faults", hudScale, hudMargin, wrote, g_updates, g_faults); }
 }
 } // namespace Hud

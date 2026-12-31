@@ -116,6 +116,7 @@ void SetArms(float up, float ahead, float pitch, float downAhead);
 
 // How far below the eyes the hands rest (meters) and how much the wrists may bend.
 void SetHands(float below, float wristDegrees);
+    void SetShake(float kept);                // how much of the game's own shaking of the view stays in first person, 0 to 1
 
 // How much of his head's movement reaches the view, how much the hands trail a
 // turn, how much his steps are smoothed, and whether the body is turned with the
@@ -137,6 +138,15 @@ void SetWeaponTilt(float degrees);
 
 // Third person: the camera this far to the right, meters, whichever way he faces.
 void SetThirdPerson(float side);
+// How far away the third person camera is to be, meters; 0 in first person. The answer is
+// what to write: it goes there in a moment, a little each frame.
+float ThirdPersonDistance(float want);
+
+// His hands hold something of the world, a ship's wheel: his arms are as the game has them.
+void HandsTaken(bool taken);
+// He swims: his arms are as whoever says so lays them, and his eyes this far over his feet, meters.
+void Swims(bool on, float eyes);
+    void Crouches(float lowered);      // the same for who crouches: how far his head is lower, meters
 
 // Whether the middle of the view is where he would hit: first person, in play, and
 // not looking through the game's own sight.

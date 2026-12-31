@@ -223,7 +223,7 @@ void SetOpen(bool open) {
 
 const struct { int* key; const char* name; } kKeys[] = { { &menuKey, "Menu Key" }, { &firstPersonToggleKey, "First Person Key" }, { &kickKey, "Kick Key" },
     { &hotkey[0], "Hotkey 1 Key" }, { &hotkey[1], "Hotkey 2 Key" }, { &hotkey[2], "Hotkey 3 Key" }, { &hotkey[3], "Hotkey 4 Key" },
-    { &hotkey[4], "Hotkey 5 Key" }, { &hotkey[5], "Hotkey 6 Key" }, { &hotkey[6], "Hotkey 7 Key" }, { &hotkey[7], "Hotkey 8 Key" } };
+    { &hotkey[4], "Hotkey 5 Key" }, { &hotkey[5], "Hotkey 6 Key" }, { &hotkey[6], "Hotkey 7 Key" }, { &hotkey[7], "Hotkey 8 Key" }, { &crouchKey, "Crouch Key" } };
 volatile bool g_taken = false; volatile ULONGLONG g_takenAt = 0;
 
 // ---- custom campaigns ----------------------------------------------------------
@@ -270,10 +270,8 @@ bool Begin() {
     static ULONGLONG askedAt = 0;
     if (!busy && !g_open && !g_blocked && !g_closing && gameart::g_ready && gameart::Ok() && Controls::AskNow()) { SetOpen(true); g_ask = true; g_askHere = false; g_focus = 0; askedAt = GetTickCount64(); g_padDriven = hasPad && (pad.buttons || pad.lt || pad.rt); }
     MenuReadsKeys(); g_taken = busy || g_open || g_blocked; g_takenAt = GetTickCount64();
-    if (!g_open) {
-        if (!busy && !g_blocked && pKeyPressed(firstPersonToggleKey)) { firstPersonActive = !firstPersonActive; Log("first person: %s", firstPersonActive ? "ON" : "off"); }
-        return false;
-    }
+    ViewKey(pKeyDown(firstPersonToggleKey) != 0, !g_open && !busy && !g_blocked);
+    if (!g_open) return false;
     float W, H; if (!Screen(W, H)) return false;
     g_s = min(H / 720.0f, min((W - 8) / WIN_W, (H - 8) / FULL_H));
     const int px = (int)(22 * g_s + 0.5f);
@@ -419,6 +417,12 @@ bool Slider(const char* label, int* v, int lo, int hi, int step, const char* uni
     return *v != was;
 }
 
+// One of a few, by name.
+bool Choice(const char* label, int* v, const char* const* names, int n, const char* help) {
+    const Row r = Place(label, true, help); const int was = *v; if (*v < 0 || *v >= n) *v = 0;
+    *v = (*v + n + (r.focused && (in.right || in.act)) - (r.focused && in.left) + r.arrow) % n;
+    Box(r, true); Middle(r, kText, names[*v]); Glow(r); return *v != was;
+}
 bool Button(const char* label, const char* value, const char* help) {
     const Row r = Place(label, false, help); Box(r, false); Middle(r, kText, value); Glow(r);
     return (r.clicked && in.mx >= X(BOX_X0)) || (r.focused && in.act);
@@ -528,7 +532,8 @@ void Set(Knob k, float v) { *k.v = v; SettingChanged(k.key); }
 
 void CameraPage() {
     Degrees("Third-Person FOV", { &customFOV, "FOV" }, 30, 130, "Field of view in third person.");
-    Steps("Camera Distance", { &cameraDistance, "Distance" }, 100, 50, 1000, 10, " m", "Distance between the camera and your character.", 100);
+    static char far_[128]; snprintf(far_, sizeof far_, "Distance to your character. In play: hold %s and turn the mouse wheel.", KeyName(firstPersonToggleKey).c_str());
+    Steps("Camera Distance", { &cameraDistance, "Distance" }, 100, 50, 1000, 10, " m", far_, 100);
     Steps("Camera Height", { &customHeight, "Height" }, 100, 0, 300, 5, " m", "Height of the camera above the ground.", 100);
     Steps("Horizontal Offset", { &cameraSide, "Side Offset" }, 100, -100, 100, 5, " cm", "Moves the camera left or right, over the shoulder.");
     Steps("Camera Follow Speed", { &followRate, "Follow Rate" }, 1000, 5, 1000, 5, "", "How quickly the camera follows your character.");
@@ -547,12 +552,13 @@ void FirstPersonPage() {
     if (Slider("First-Person FOV", &n, 40, 130, 1, "\x7F", "Field of view in first person.")) { firstPersonFOV = n * RAD; SettingChanged("First Person FOV"); }
     Steps("Head Bob", { &firstPersonHeadBob, "First Person Head Bob" }, 100, 0, 100, 5, "%", "Intensity of head movement while walking and running.");
     Steps("Camera Smoothing", { &firstPersonSmoothing, "First Person Smoothing" }, 100, 0, 300, 10, "%", "Smooths the camera on stairs and uneven ground.");
+    Steps("Screen Shake", { &firstPersonShake, "First Person Screen Shake" }, 100, 0, 100, 10, "%", "How much heavy steps and impacts nearby shake the view in first person.");
     Steps("Look-Down Offset", { &firstPersonLookDownLean, "First Person Look Down Lean" }, 100, 0, 40, 1, " cm", "Moves the camera forward when looking down.");
     if (Toggle("Reticle", &reticle, "Shows the bow sight at the center of the screen.")) SettingChanged("Reticle");
     Steps("Reticle Size", { &reticleSize, "Reticle Size" }, 100, 50, 300, 10, "%", "Size of the reticle.");
     if (Button("Restore Defaults", "Restore", "Restores the default first-person settings.")) {
         Set({ &firstPersonFOV, "First Person FOV" }, 1.536f); Set({ &firstPersonHeadBob, "First Person Head Bob" }, 0.25f);
-        Set({ &firstPersonSmoothing, "First Person Smoothing" }, 1.0f); Set({ &firstPersonLookDownLean, "First Person Look Down Lean" }, 0.14f);
+        Set({ &firstPersonSmoothing, "First Person Smoothing" }, 1.0f); Set({ &firstPersonShake, "First Person Screen Shake" }, 0.0f); Set({ &firstPersonLookDownLean, "First Person Look Down Lean" }, 0.14f);
         reticle = false; SettingChanged("Reticle"); Set({ &reticleSize, "Reticle Size" }, 1.0f);
     }
 }
@@ -566,13 +572,13 @@ void ViewmodelPage() {
     Steps("Weapon Sway", { &firstPersonSway, "First Person Sway" }, 100, 0, 400, 10, "%", "Intensity of weapon movement when turning.");
     Steps("Vertical Tracking", { &firstPersonArmFollow, "First Person Arm Follow" }, 100, 0, 100, 5, "%", "How closely the viewmodel follows when looking up and down.");
     Steps("Wrist Rotation Limit", { &firstPersonWristBend, "First Person Wrist Bend" }, 1, 0, 90, 5, "\x7F", "Maximum wrist rotation. Lower values point weapons forward.");
-    Steps("Weapon Tilt", { &weaponTilt, "First Person Weapon Tilt" }, 1, -20, 60, 5, "\x7F", "How far up weapons point while you are not attacking.");
+    Steps("Weapon Angle", { &weaponTilt, "First Person Weapon Angle" }, 1, -20, 80, 5, "\x7F", "How far up weapons point while you are not attacking.");
     Steps("Dual-Wield Spacing", { &dualWieldSpacing, "First Person Dual Wield Spacing" }, 100, 30, 90, 2, " cm", "Distance between your hands when dual-wielding.");
     Steps("Dual-Wield Angle", { &dualWieldAngle, "First Person Dual Wield Angle" }, 1, -30, 30, 1, "\x7F", "Angles both weapons inward or outward when dual-wielding.");
     if (Button("Restore Defaults", "Restore", "Restores the default viewmodel settings.")) {
         Set({ &viewmodelFOV, "First Person Viewmodel FOV" }, -1.0f); Set({ &viewmodelRight, "First Person Hands Right" }, 0); Set({ &viewmodelUp, "First Person Hands Up" }, 0); Set({ &viewmodelForward, "First Person Hands Forward" }, 0);
         Set({ &firstPersonSway, "First Person Sway" }, 1.0f); Set({ &firstPersonArmFollow, "First Person Arm Follow" }, 0.8f); Set({ &firstPersonWristBend, "First Person Wrist Bend" }, 25.0f);
-        Set({ &dualWieldSpacing, "First Person Dual Wield Spacing" }, 0.58f); Set({ &dualWieldAngle, "First Person Dual Wield Angle" }, 8.0f); Set({ &weaponTilt, "First Person Weapon Tilt" }, 40.0f);
+        Set({ &dualWieldSpacing, "First Person Dual Wield Spacing" }, 0.58f); Set({ &dualWieldAngle, "First Person Dual Wield Angle" }, 8.0f); Set({ &weaponTilt, "First Person Weapon Angle" }, 65.0f);
     }
 }
 void HudPage() {
@@ -580,6 +586,7 @@ void HudPage() {
     Steps("Edge Margin", { &hudMargin, "HUD Edge Margin" }, 100, 0, 200, 5, "%", "Distance between the HUD and the edges of the screen.");
     if (Button("HUD Layout", "Edit", "Move each HUD element anywhere on screen.")) g_layout = true;
     if (Toggle("MP Bar", &spellMana, "Spells cost MP instead of having castings. Herbs and bonfires restore it, attunement raises it.")) SettingChanged("MP Bar");
+    if (Toggle("MP Above Stamina", &manaSecond, "Health, MP, stamina from top to bottom. Off: health, stamina, MP.")) SettingChanged("MP Bar Above Stamina");
     if (Button("Restore Defaults", "Restore", "Restores the original HUD size and layout.")) {
         Set({ &hudScale, "HUD Scale" }, 1.0f); Set({ &hudMargin, "HUD Edge Margin" }, 1.0f);
         for (int i = 0; i < Hud::COUNT; ++i) { Set({ &hudX[i], kHudKeys[i].x }, 0); Set({ &hudY[i], kHudKeys[i].y }, 0); }
@@ -608,6 +615,7 @@ void HotkeyRow(int i, const Controls::Choice* c, int n) {
 void HotkeysPage() {
     static Controls::Choice c[24]; const int n = Controls::Choices(c, 24);
     KeyRow("Kick", &kickKey, "Kick Key", "Kicks or guard breaks with the weapon in your main hand.");
+    if (Toggle("Jump Without Running", &jumpAnytime, "The jump button is enough. If roll and jump share a button, he still has to run.")) SettingChanged("Jump Without Running");
     for (int i = 0; i < Controls::HOTKEYS; ++i) HotkeyRow(i, c, n);
     if (Button("Restore Defaults", "Restore", "Clears every hotkey and sets the keys back to 1 through 8."))
         for (int i = 0; i < Controls::HOTKEYS; ++i) { hotkey[i] = '1' + i; hotkeyItem[i] = 0; SettingChanged(kKeys[3 + i].name); SettingChanged(kHotItem[i]); }
@@ -662,13 +670,20 @@ void CampaignsPage() {
     if (leave) SetOpen(false);
 }
 void SystemPage() {
-    KeyRow("Toggle First Person", &firstPersonToggleKey, "First Person Key", "Switches between first-person and third-person view.");
+    KeyRow("Toggle First Person", &firstPersonToggleKey, "First Person Key", "Tap: first or third person. Hold and turn the mouse wheel: camera distance.");
     KeyRow("Open Configurator", &menuKey, "Menu Key", "Opens this menu. On a controller, press both sticks.");
     if (Button("Recommended Controls", "View", "Modern keyboard and mouse controls for the game.")) { g_ask = g_askHere = true; g_focus = 0; }
     if (Toggle("Borderless Window", &borderlessWindow, "Fills the screen without exclusive fullscreen. Restart the game after turning it on.")) SettingChanged("Borderless");
     if (Toggle("Double Click Fix", &doubleClickFix, "Registers every click when you attack quickly. Keep it on with the recommended controls.")) SettingChanged("Double Click Fix");
     bool log = enableLog && firstPersonProbe;
     if (Toggle("Debug Logging", &log, "Writes a log file for troubleshooting.")) { enableLog = firstPersonProbe = log; SettingChanged("Log"); SettingChanged("First Person Probe"); }
+    if (Toggle("Swimming", &swimming, "In custom campaigns: swim in deep water, and drown at 0 stamina. Off: deep water kills.")) SettingChanged("Swimming");
+    if (Toggle("Crouching", &crouching, "Enemies see and hear you less. On a controller, click the left stick.")) SettingChanged("Crouching");
+    if (Toggle("Crouch Lowers Camera", &crouchCamera, "Off: the third-person camera stays at standing height while you crouch.")) SettingChanged("Crouch Lowers Camera");
+    KeyRow("Crouch Key", &crouchKey, "Crouch Key", "Tap: down, and up again. Ctrl, Shift and Alt still work together with other buttons.");
+    if (Toggle("Real Jumping", &realJumping, "Jump standing or moving, and steer a little. Off: the game's own jump.")) SettingChanged("Real Jumping");
+    static const char* const kPrompts[3] = { "Automatic", "Controller", "Keyboard and Mouse" };
+    if (Choice("Button Prompts", &buttonPrompts, kPrompts, 3, "Which buttons the game names. Automatic: those of what you used last.")) SettingChanged("Button Prompts");
 }
 
 // The bow's own sight in the middle of the screen, where arrows and spells go.
@@ -678,28 +693,23 @@ void Reticle() {
     const float s = floorf(44 * H / 720 * max(0.25f, min(4.0f, reticleSize)) * 0.5f + 0.5f), x = floorf(W * 0.5f), y = floorf(H * 0.5f);
     Art(gameart::kSight, x - s, y - s, x + s, y + s, Tint(0.9f));
 }
-// The MP bar: the stamina bar of l01_01_hp.flo once more, one bar further down, with
+// The MP bar: the stamina bar of l01_01_hp.flo once more, in its place (hud.cpp puts
+// stamina one bar further down then) or one bar under it, with
 // its own pieces, places and masks. u, v are places on the bars' sheet, x and y the
 // ones of the 1280 x 720 the game lays its HUD out on; what is outside x0..x1 is cut off.
 struct BarPen {
-    float W, H, dx, fade; LoaderSprite s;
+    float W, H, dx, fade; LoaderSprite s; float down;
     void Piece(float u0, float v0, float u1, float v1, float ax, float ay, float bx, float by, float x0 = -1e6f, float x1 = 1e6f, float a = 1) const {
         const float l = max(ax, x0), r = min(bx, x1); if (r <= l) return;
         const float ul = u0 + (u1 - u0) * (l - ax) / (bx - ax), ur = u0 + (u1 - u0) * (r - ax) / (bx - ax); float px, py, qx, qy;
-        Hud::Spot(Hud::HEALTH, W, H, l + dx, ay + Hud::MANA_BAR, px, py); Hud::Spot(Hud::HEALTH, W, H, r + dx, by + Hud::MANA_BAR, qx, qy);
+        Hud::Spot(Hud::HEALTH, W, H, l + dx, ay + down, px, py); Hud::Spot(Hud::HEALTH, W, H, r + dx, by + down, qx, qy);
         pDrawSpriteUV(px, py, qx, qy, ul / 256, v0 / 128, ur / 256, v1 / 128, s, Tint(a * fade));
     }
 };
 void ManaBar() {
-    // It comes and goes with the game's: in from the left over 4 steps, out over 4 (30 a second).
-    static ULONGLONG since = 0; static bool was = false; const bool on = spellMana && Hud::BarsShown(); const ULONGLONG now = GetTickCount64();
-    if (on != was) { was = on; since = now; }
-    const float step = min(4.0f, (now - since) * 0.03f); if (!spellMana || (!on && step >= 4)) return;
-    float length, filled, lost; if (!Mana::Bar(length, filled, lost) || !gameart::g_ready || !gameart::Ok()) return;
-    BarPen d; d.s = gameart::Get(gameart::kBars, pRegisterSprite); if (!d.s || !Screen(d.W, d.H)) return;
-    static const float IN_X[5] = { -51, -24.75f, -6, 5.25f, 9 }, IN_A[5] = { 0, .44f, .753f, .941f, 1 }, OUT_X[5] = { 9, -6, -21, -36, -51 }, OUT_A[5] = { 1, .753f, .502f, .251f, 0 };
-    const int i = min(3, (int)step); const float f = step - i; const float *x = on ? IN_X : OUT_X, *a = on ? IN_A : OUT_A;
-    d.dx = x[i] + (x[i + 1] - x[i]) * f; d.fade = a[i] + (a[i + 1] - a[i]) * f;
+    // It comes, goes and fades with the game's two: from where they are this frame, and as solid.
+    BarPen d; float length, filled, lost; if (!spellMana || !Hud::BarsAt(d.dx, d.fade) || !Mana::Bar(length, filled, lost) || !gameart::g_ready || !gameart::Ok()) return;
+    d.down = Hud::StaminaLow() ? 0 : Hud::MANA_BAR; d.s = gameart::Get(gameart::kBars, pRegisterSprite); if (!d.s || !Screen(d.W, d.H)) return;
     // the frame: two stretches and the end, moved along behind a mask by how long the bar is
     float t = 1 - length; const float at = 245.3f - 980.8f * t - 2.35f, m0 = 182 - 2.35f, m1 = 1167 - 2.35f;
     d.Piece(140.69f, 44.3f, 220.15f, 57.95f, at - 494.7f, 87.55f, at + 183.1f, 101.2f, m0, m1); d.Piece(140.69f, 44.3f, 220.15f, 57.95f, at + 183.1f, 87.55f, at + 860.8f, 101.2f, m0, m1); d.Piece(190.85f, 44.5f, 256, 58.15f, at + 860.8f, 87.55f, at + 926, 101.2f, m0, m1);
@@ -708,7 +718,8 @@ void ManaBar() {
     t = 1 - lost; const float y = 181.65f - 735.45f * t + c; if (lost > filled) d.Piece(116.01f, 92.1f, 128.01f, 104.8f, 182.6f + c, 87.5f, 1158.5f + c, 100.2f, y, y + (30.67f - 7.66f * t) * 32);
     t = 1 - filled; const float b = 178.55f - 732.35f * t + c; if (filled > 0) d.Piece(36.45f, 109.1f, 92.45f, 121.1f, 182.9f + c, 87.5f, 1164.6f + c, 99.5f, b, b + (30.81f - 7.8f * t) * 32);
     const float o = 1139.2f - 980 * (1 - length) + 2.25f; d.Piece(141.25f, 91, 177.5f, 108.4f, o, 86.05f, o + 36.25f, 103.45f);
-    d.Piece(0, 106, 25.85f, 128, 174.2f, 83.2f, 200.05f, 105.2f);       // the arm that holds the stamina bar, once more
+    // what holds the bars on the left: longer by a bar, and its prong under the lowest one only (hud.cpp, Holder)
+    d.down = 0; const float end = 96.2f + Hud::MANA_BAR; d.Piece(0, 106, 25.85f, 119, 174.2f, 83.2f, 200.05f, 96.2f); d.Piece(0, 113, 25.85f, 118, 174.2f, 96.2f, 200.05f, end); d.Piece(0, 119, 25.85f, 128, 174.2f, end, 200.05f, end + 9);
 }
 } // namespace
 

@@ -5,9 +5,15 @@
 #include <cstdio>
 #include <cstdarg>
 #include <cmath>
+#include <malloc.h>
+#include <string>
+#include <vector>
 #include "hud.h"
+#include "files/dcx.h"
+#include "files/bnd.h"
+#include "files/ds2archive.h"
 #include "settings.h"
-bool cutsceneLetterboxing = true, spellMana = false; float hudScale = 1, hudMargin = 1, hudX[6], hudY[6];
+bool cutsceneLetterboxing = true, spellMana = false, manaSecond = true; float hudScale = 1, hudMargin = 1, hudX[6], hudY[6];
 typedef unsigned long long U64;
 static void Say(const char* f, ...) { va_list a; va_start(a, f); printf("  log: "); vprintf(f, a); va_end(a); printf("\n"); }
 static int fails = 0; static void Check(bool ok, const char* w) { printf("  %s  %s\n", ok ? "ok  " : "FAIL", w); if (!ok) fails++; }
@@ -15,6 +21,30 @@ static float got[12]; static int gotDirty, calls;
 static void Child(void*, float, int dirty, float* m) { memcpy(got, m, 48); gotDirty = dirty; calls++; }
 static U64 Ret(void*) { return 7; }
 static LONG WINAPI Crash(EXCEPTION_POINTERS* e) { printf("CRASH %lx at %p\n", e->ExceptionRecord->ExceptionCode, e->ExceptionRecord->ExceptionAddress); fflush(stdout); TerminateProcess(GetCurrentProcess(), 9); return 0; }
+static size_t g_len = 0;
+// A scene as the game builds it: the layout out of the player's own install, put together by the game's own code (0xB50F20).
+static BYTE* Layout(const char* exe, const char* name) {
+    std::string dir = exe, why; dir.resize(dir.find_last_of('\\') + 1); souls::Ds2Archive arc; souls::Bytes packed, raw; std::vector<souls::BndEntry> in;
+    const souls::Ds2Entry* const e = arc.Open(dir, "GameDataEbl", &why) ? arc.Find("/menu/01.febnd.dcx") : nullptr;
+    if (!e || !arc.Read(*e, packed, &why) || !souls::Decompress(packed.data(), packed.size(), raw, nullptr, &why) || !souls::ReadBnd(raw.data(), raw.size(), in, &why)) { printf("  %s\n", why.c_str()); return nullptr; }
+    for (const auto& f : in) if (f.size > 0x60 && std::string(f.name.begin(), f.name.end()).find(name) != std::string::npos) { BYTE* const d = (BYTE*)_aligned_malloc(f.size, 16); memcpy(d, f.data, f.size); g_len = f.size; return d; }
+    printf("  no %s\n", name); return nullptr;
+}
+static void* Room(void*, size_t n, size_t) { void* const p = _aligned_malloc(n + 1, 16); memset(p, 0, n + 1); return p; }
+static void Free(void*, void* p) { _aligned_free(p); }
+static bool Build(U64 b, BYTE* layout, int scene, BYTE* control, BYTE* root) {
+    static void* table[32]; for (auto& v : table) v = (void*)&Ret; table[9] = table[10] = (void*)&Room; table[13] = (void*)&Free; static void* heap[1] = { table }; static BYTE sheets[64 * 24]; static U64 set[2][2]; static BYTE* had[2]; int k = had[0] && had[0] != layout; 
+    if (had[k] != layout) { had[k] = layout; if (!((bool(*)(void*, void*, int))(b + 0xB546A0))(set[k], layout, (int)g_len)) return false; }
+    for (int i = 0; i < *(unsigned short*)(layout + 0x50); ++i) { BYTE* const s = *(BYTE**)(layout + 0x28) + 0x28 * i; if (*(int*)s != scene) continue;
+        *(void**)(control + 8) = heap; *(void**)(control + 0x18) = sheets; *(int*)(control + 0x24) = 0; control[0x28] = 0; *(void**)(root + 0x38) = nullptr; return ((bool(*)(void*, void*, void*, void*))(b + 0xB50F20))(control, set[k], *(void**)(s + 8), root); }
+    return false;
+}
+// The way to one thing in it, by hand: "46/45/11" sprites, their places on the way.
+static BYTE* At(U64 b, BYTE* p, std::initializer_list<int> ids, BYTE** place = nullptr) {
+    for (int id : ids) { BYTE* next = nullptr; for (BYTE* c = *(BYTE**)(p + 0x38); c && !next; c = *(BYTE**)(c + 0x28)) { const bool in = *(U64*)c == b + 0x11DDFA8; BYTE* const is = in ? *(BYTE**)(c + 0x38) : c; const bool shape = *(U64*)is == b + 0x11DEA18; if (**(unsigned short**)(is + (shape ? 0x40 : 0x48)) == id) { next = is; if (place) *place = in ? c : nullptr; } } if (!next) return nullptr; p = next; }
+    return p;
+}
+static void Stand(U64 b, BYTE* p) { const U64 t = *(U64*)p - b; if (t == 0x11DEA18 || t == 0x11DE848) return; if (t != 0x11DDFA8) (*(void(***)(BYTE*, float, bool))p)[0xB8 / 8](p, 1, true); for (BYTE* c = *(BYTE**)(p + 0x38); c; c = *(BYTE**)(c + 0x28)) Stand(b, c); }
 struct Fake { alignas(16) BYTE root[0x90], control[0x40], scene[0x40], owner[0x200]; void* childTable[64]; BYTE child[0x60]; };
 int main(int, char** a) {
     setvbuf(stdout, 0, _IONBF, 0); SetUnhandledExceptionFilter(Crash);
@@ -72,16 +102,40 @@ int main(int, char** a) {
         Check(room, "with an MP bar: the effects and the icon under the bars are one bar lower, nothing else moved"); Check(turns == 50 && fabsf(time - .016f) < 1e-6f, "it is told of every update of the bars, once"); Check(Hud::BarsShown(), "and they count as shown");
         for (int i : { 1, 3, 4 }) Tick(i); f[0].root[0x88] = 0; Sleep(150); for (int i = 0; i < 9; i++) Tick(i); Check(!Hud::BarsShown(), "the bars hidden: not, whatever else is up"); f[0].root[0x88] = 1; Hud::OnBars(nullptr);
         hudScale = 1; spellMana = false; for (int i = 0; i < 9; i++) { Tick(i); back &= got[0] == 1 && got[3] == T[i].x && got[7] == T[i].y; } Check(back, "switched off: exactly the game's again"); }
-    {   // the bars of a cutscene: the real picture table, its update stood in for
-        static Fake z; static BYTE text[0x60], rec1[8] = { 7 }, rec2[8] = { 9 }; void** pt = (void**)(b + 0x11DE318); void* tab2[1]; (void)tab2; DWORD old; VirtualProtect(pt, 0x300, PAGE_READWRITE, &old); const void* realUpdate = pt[0x168 / 8]; pt[0x168 / 8] = (void*)&Child;
-        memset(&z, 0, sizeof z); ((void*(*)(void*))(b + 0xB6B730))(z.root); BYTE rec[40] = {}; ((void(*)(void*, void*))(b + 0xB6BAE0))(z.root, rec); z.root[0x88] = 1; z.root[0x31] = 0x11;
-        *(void**)z.child = pt; *(void**)(z.child + 0x48) = rec1; *(void**)text = pt; *(void**)(text + 0x48) = rec2; *(void**)(z.child + 0x28) = text; *(void**)(z.root + 0x38) = z.child;
+    {   // health and stamina as the game builds them: how they come and go, stamina one bar down and back, the holder
+        BYTE* const file = Layout(a[1], "l01_01_hp"); BYTE* const root = f[0].root, *const control = f[0].control; bool built = file && Build(b, file, 0, control, root); Check(built, "the scene of health and stamina, from the game's own file, by the game's own code");
+        if (built) {
+            const int part[8] = { 11, 17, 21, 24, 33, 14, 18, 36 }; BYTE* place = nullptr, *outer = At(b, root, { 46 }), *inner = At(b, root, { 46, 45 }, &place); BYTE* holder = At(b, root, { 46, 45, 37 });
+            const auto Shape = [&](int id) { BYTE* p = At(b, root, { 46, 45, id }); while (p && *(U64*)p != b + 0x11DEA18 && *(U64*)p != b + 0x11DE848) { BYTE* c = *(BYTE**)(p + 0x38), *n = nullptr; for (; c; c = *(BYTE**)(c + 0x28)) { n = *(U64*)c == b + 0x11DDFA8 ? *(BYTE**)(c + 0x38) : c; if (*(U64*)c != b + 0x11DDFA8 || *(U64*)(c + 0x50)) break; } p = n; } return p; };      // what is drawn, or the mask it is drawn behind
+            const auto Y = [&](int id) { BYTE* const s = Shape(id); return *(U64*)s == b + 0x11DEA18 ? (*(float**)(s + 0x48))[7] : *(float*)(s + 0x5C); };
+            const auto Goto = [&](float frame) { (*(void(***)(BYTE*, float, bool))outer)[0xB8 / 8](outer, frame, false); Stand(b, inner); };      // all under it stands at 1, a full bar
+            const auto Step = [&](bool on, bool second, float k) { spellMana = on; manaSecond = second; hudScale = k; Tick(0); };
+            printf("  the tree: sprite 46 %p, 45 %p in a place %p, holder %p\n", outer, inner, place, holder); Check(outer && inner && place && holder && Shape(11) && Shape(33) && Shape(14), "sprites, their places and the holder are where hud.cpp says");
+            // the game's own way in, a step a frame: the MP bar is where the game has the others, and as solid
+            float x = 0, al = 0; int in = 0, out = 0; bool with = true; const float WAY[5] = { -51, -24.75f, -6, 5.25f, 9 }, SOLID[5] = { 0, 0x70 / 255.f, 0xC0 / 255.f, 0xF0 / 255.f, 1 };
+            const auto Same = [&] { const bool there = Hud::BarsAt(x, al); const float is = (*(float*)(place + 0x6C) - *(float*)(root + 0x5C)) / *(float*)(root + 0x50); const bool on = *(U64*)(place + 0x50) && place[0x98]; return there == on && (!on || (fabsf(x - is) < 1e-3f && fabsf(al - place[0x98] / 255.f) < 1e-3f)); };
+            for (float k : { 1.f, .9f, 1.7f }) { Step(true, true, k); Goto(1); for (int i = 0; i < 30; ++i) { ((void(*)(void*, float))(b + 0xB508E0))(control, 1 / 60.f); with &= Same(); for (int n = 1; n < 5; ++n) if (Hud::BarsAt(x, al) && fabsf(x - WAY[n]) < 1e-2f && fabsf(al - SOLID[n]) < .01f) in |= 1 << n; }
+                with &= Hud::BarsAt(x, al) && fabsf(x - 9) < 1e-2f && al == 1; Goto(12); for (int i = 0; i < 40; ++i) { ((void(*)(void*, float))(b + 0xB508E0))(control, 1 / 60.f); with &= Same(); if (Hud::BarsAt(x, al) && al > 0 && al < 1) ++out; } with &= !Hud::BarsAt(x, al); }
+            Check(with && in == 30 && out > 6, "in and out, the MP bar goes along with the game's own two: every frame the same place and the same fade, and gone when they are"); if (!with || in != 30 || out <= 6) printf("    with %d in %x out %d\n", with, in, out);
+            Goto(1); Step(true, true, 1); for (int i = 0; i < 30; ++i) Tick(0); const bool up = Hud::BarsAt(x, al); *(int*)(f[0].scene + 0x18) = 1; Tick(0); const bool gone = !Hud::BarsAt(x, al); *(int*)(f[0].scene + 0x18) = 0; Tick(0); Check(up && gone && Hud::BarsAt(x, al), "hidden by the game (a menu, a cutscene): gone in the same frame, and back in the same frame");
+            // the order
+            const auto Settle = [&](bool on, bool second, float k) { Step(on, second, k); Step(on, second, k); }; float was[8]; Settle(false, true, 1); for (int i = 0; i < 8; ++i) was[i] = Y(part[i]);
+            const auto Right = [&](bool on, bool second, float k) { Settle(on, second, k); float s, X, Y0; Hud::Placed(0, s, X, Y0); bool ok = Hud::StaminaLow() == (on && second); for (int i = 0; i < 8; ++i) { const float want = Y0 + s * (was[i] + (i < 5 && on && second ? Hud::MANA_BAR : 0)); if (fabsf(Y(part[i]) - want) > .01f) { printf("    piece %d at %.2f, not %.2f (on %d second %d scale %.1f)\n", part[i], Y(part[i]), want, on, second, k); ok = false; } } return ok; };
+            float base = 0, bx = 0, by = 0; Hud::Placed(0, base, bx, by); for (float& w : was) w = (w - by) / base;
+            Check(Right(true, true, 1) && Right(true, true, .9f) && Right(true, true, 1.6f), "MP above stamina: all five pieces of stamina one bar down at every size, health where it was"); Check(Right(true, false, .9f) && Right(true, true, .9f) && Right(false, true, .9f) && Right(false, false, 1), "MP below stamina, above again, and off: right every time it is switched");
+            // the holder: what is drawn and what of the sheet
+            const auto Ends = [&](float to) { return (*(float**)(holder + 0x50))[3] == to && (*(float**)(holder + 0x58))[3] == to; }; float other[8]; memcpy(other, *(float**)(holder + 0x58) + 4, 16); Settle(true, true, 1); bool cut = Ends(119); Settle(true, false, 1); cut &= Ends(119); Settle(false, true, 1); bool whole = Ends(128) && !memcmp(other, *(float**)(holder + 0x58) + 4, 16); Settle(true, true, 1); cut &= Ends(119); Check(cut, "the prong between the bars is gone with an MP bar, in both orders"); Check(whole, "and back without one; nothing else is cut");
+            // a loading screen: built anew
+            built = Build(b, file, 0, control, root); outer = At(b, root, { 46 }); inner = At(b, root, { 46, 45 }, &place); holder = At(b, root, { 46, 45, 37 }); Goto(1); for (int i = 0; i < 30; ++i) Tick(0); Check(built && Right(true, true, 1) && Ends(119) && Hud::BarsAt(x, al) && al == 1, "built anew after a loading screen: right at once");
+            Settle(false, true, 1); *(void**)(root + 0x38) = f[0].child; Tick(0);
+        }
+    }
+    {   // the bars of a cutscene, the same way
+        BYTE* const file = Layout(a[1], "l01_12_talk"); static Fake z; memset(&z, 0, sizeof z); ((void*(*)(void*))(b + 0xB6B730))(z.root); BYTE rec[40] = {}; ((void(*)(void*, void*))(b + 0xB6BAE0))(z.root, rec); z.root[0x88] = 1; z.root[0x31] = 0x11; DWORD old;
         *(float*)(z.control + 0x38) = 1 / 30.f; *(void**)(z.control + 0x30) = z.root; *(void**)(z.scene + 0x28) = z.control; U64* t = (U64*)(b + 0x10B0068); VirtualProtect(t, 48, PAGE_READWRITE, &old); t[2] = (U64)&Ret; *(U64*)z.owner = b + 0x10B0068;
-        ((U64(*)(void*, void*, void*, unsigned, unsigned, int))(b + 0x505C50))(z.owner, nullptr, nullptr, 0, 0x11, 0); *(void**)(z.owner + 8) = z.scene;
-        float textX = 0; auto Run = [&](bool on) { cutsceneLetterboxing = on; calls = 0; ((void(*)(void*, float))(b + 0xB508E0))(z.control, 0.016f); return calls; };
-        Run(true); Check(calls == 2 && *(void**)z.child != pt && *(void**)text == pt, "letterbox: only the bars are taken over, not the text");
-        *(void**)(z.child + 0x28) = nullptr; Run(true); bool shown = calls == 1 && got[7] == 0; Run(false); bool gone = got[7] > 9000 && (gotDirty & 7) == 7; Run(false); gone &= got[7] > 9000; Run(true); bool back = got[7] == 0 && (gotDirty & 7) == 7;
-        Check(shown, "on: the bars are where the game has them"); Check(gone, "off: they are off the screen"); Check(back, "on again while it runs: they are back"); (void)textX; pt[0x168 / 8] = (void*)realUpdate;
+        ((U64(*)(void*, void*, void*, unsigned, unsigned, int))(b + 0x505C50))(z.owner, nullptr, nullptr, 0, 0x11, 0); *(void**)(z.owner + 8) = z.scene; const bool built = file && Build(b, file, 1, z.control, z.root); Check(built, "the scene of the letterbox, from the game's own file");
+        if (built) { BYTE* const bars = At(b, z.root, { 9 }), *const shape = At(b, z.root, { 9, 7 }); (*(void(***)(BYTE*, float, bool))bars)[0xB8 / 8](bars, 1, false); const auto Run = [&](bool on) { cutsceneLetterboxing = on; for (int i = 0; i < 2; ++i) ((void(*)(void*, float))(b + 0xB508E0))(z.control, 1 / 60.f); return (*(float**)(shape + 0x48))[7]; };
+            const float is = Run(true); Check(fabsf(is) < 1000 && *(void**)bars != (void*)(b + 0x11DE318), "on: the bars are where the game has them"); Check(Run(false) > 9000 && Run(false) > 9000, "off: they are off the screen"); Check(fabsf(Run(true)) < 1000, "on again while it runs: they are back"); }
     }
     LARGE_INTEGER q, t0, t1; QueryPerformanceFrequency(&q); QueryPerformanceCounter(&t0); for (int r = 0; r < 100000; r++) Tick(r % 9); QueryPerformanceCounter(&t1); printf("  %.2f us for all nine each frame\n", (t1.QuadPart - t0.QuadPart) * 1e6 / q.QuadPart / 100000 * 9);
     printf("  where they go at scale 1, margin 0 on 1920 x 1080:\n"); hudMargin = 0; for (int i = 0; i < Hud::COUNT; i++) { float r[4], ux, uy; Hud::Box(i, 1920, 1080, r, ux, uy); printf("   %-17s %5.0f %5.0f - %5.0f %5.0f\n", Hud::Get(i).name, r[0], r[1], r[2], r[3]); }

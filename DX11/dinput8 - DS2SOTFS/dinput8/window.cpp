@@ -98,27 +98,35 @@ void OnFrame(BYTE* display) {
 // Read from 0xAF4473 on: the game keeps a mask of who wants its pointer (input +
 // 0x66C: bit 0 the window's title bar, from the last message about it until the next
 // one about the inside; bit 1 its menus) and what ShowCursor answered last (+ 0x668).
-// It asks for the pointer once while that answer is 0 and puts it away until it is 0
-// again, and with nothing at + 0x684 it moves the pointer to the middle every frame.
-// Windows shows a pointer at 0 too, so once the count is off by one, as after Alt+Tab,
-// the pointer stays, held in the middle. The game's own wish is what is kept to here.
+// Every frame, while it is wanted and that answer is not 0, it asks for the pointer
+// once more; while it is not wanted and the answer is 0, it puts it away once more.
+// So 0 is there and -1 is away, and it knows of nothing else. But the count is not its
+// alone: the loader adds to it while a menu or the level editor has the mouse. If the
+// game wants its pointer then, the answer is 1, then 2, and it goes on asking every
+// frame for good; and when it wants it no longer, the answer is not 0, so it never puts
+// it away. The same if anything else leaves the count one too high while the answer
+// says away. Its own wish is what is kept to here, and its answer is put right with it.
 const U64 GAME = 0x16751F8; const int INPUT_AT = 0x60, WANTED = 0x66C, ANSWER = 0x668, FREE = 0x684, TITLE_BAR = 0x13B;
 int (WINAPI* g_count)(BOOL) = &ShowCursor;
-int g_took = 0; ULONGLONG g_seenAt = 0; volatile LONG g_putAway = 0, g_stuck = 0; DWORD g_stuckIs[4] = {};      // g_stuck: it was on screen in the middle for a while although the player plays; what the game said then
+ULONGLONG g_seenAt = 0; volatile LONG g_putAway = 0, g_ranOn = 0, g_stuck = 0; DWORD g_stuckIs[4] = {};      // g_stuck: it was on screen in the middle for a while although the player plays; what the game said then
 bool OnScreen() { CURSORINFO c = { sizeof c }; return GetCursorInfo(&c) && (c.flags & CURSOR_SHOWING) && c.hCursor; }
-void GiveBack() { while (g_took > 0) { g_count(TRUE); --g_took; } g_seenAt = 0; }
 // "ours": the game's window is in front and nothing drawn over the game has the mouse.
 void Pointer(BYTE* game, bool ours, bool inside, bool shown, ULONGLONG now) {
     BYTE* const in = game ? *(BYTE**)(game + INPUT_AT) : nullptr; if (!in) return;
-    DWORD& wanted = *(DWORD*)(in + WANTED);
-    if (!ours || *(DWORD*)(in + FREE) || (wanted & ~1u)) { GiveBack(); return; }
-    if (wanted && inside) { wanted = 0; game[TITLE_BAR] = 0; }       // it has left the title bar without a word
-    if (wanted) { GiveBack(); return; }
-    if (*(DWORD*)(in + ANSWER) || !shown) { g_seenAt = 0; return; }  // the game is still at it, or all is well
+    DWORD& wanted = *(DWORD*)(in + WANTED); int& answer = *(int*)(in + ANSWER);
+    if (wanted && answer > 0) {                                      // it has it, and would go on asking
+        if (ours) for (int i = 0; i < 1 << 20 && g_count(FALSE) > 0; ++i) {}
+        answer = 0; InterlockedIncrement(&g_ranOn);
+    }
+    if (!ours) { g_seenAt = 0; return; }
+    if (wanted == 1 && inside && !*(DWORD*)(in + FREE)) { wanted = 0; game[TITLE_BAR] = 0; }       // it has left the title bar without a word
+    const bool wrong = wanted ? !shown && !answer : shown && answer; if (!wrong) { g_seenAt = 0; return; }      // the game is at it itself, or all is well
     if (!g_seenAt) g_seenAt = now;
-    if (now - g_seenAt < 250) return;
-    for (int i = 0; i < 16; ++i) { ++g_took; if (g_count(FALSE) < 0) break; }
-    g_seenAt = 0; InterlockedIncrement(&g_putAway);
+    if (now - g_seenAt < (answer > 0 ? 0u : 100u)) return;
+    int is = 0;
+    if (wanted) { for (int i = 0; i < 1 << 20 && (is = g_count(TRUE)) < 0; ++i) {} if (is > 0) g_count(FALSE); answer = 0; }
+    else { for (int i = 0; i < 1 << 20 && (is = g_count(FALSE)) >= 0; ++i) {} if (is < -1) g_count(TRUE); answer = -1; InterlockedIncrement(&g_putAway); }
+    g_seenAt = 0;
 }
 // The game holds it in the middle only in play: there for three seconds, it is stuck, whoever wants it. That is only written down, once each time: with what the game wants, answered and has free, and who has the mouse.
 void Watch(BYTE* game, bool front, bool shown, const POINT& p, const RECT& r, ULONGLONG now) {
@@ -151,7 +159,10 @@ void FixClicks(bool on) {
 // The loader keeps the mouse and keyboard from the game while the menu holds them,
 // but lets a button through that is still down when it lets go. These sit in front
 // of the game's own DirectInput devices: every device of one kind shares one table.
-volatile LONG g_held = 0;
+//
+// The wheel is read by the game from the state of the mouse (0xF074E2: 20 bytes, the
+// wheel's turn since the last time at +8), and is taken out of there while it is ours.
+volatile LONG g_held = 0, g_wheel = 0; volatile LONGLONG g_wheelTill = 0;
 typedef HRESULT(STDMETHODCALLTYPE* StateFn)(void*, DWORD, void*);
 typedef HRESULT(STDMETHODCALLTYPE* DataFn)(void*, DWORD, DIDEVICEOBJECTDATA*, DWORD*, DWORD);
 struct Table { void** at; StateFn state; DataFn data; } g_tables[6] = {}; int g_tableN = 0;
@@ -160,13 +171,20 @@ const Table* Of(void* dev) { void** const t = *(void***)dev; for (int i = 0; i <
 HRESULT STDMETHODCALLTYPE OnState(void* dev, DWORD size, void* out) {
     const Table* const t = Of(dev); if (!t) return E_FAIL;
     const HRESULT hr = t->state(dev, size, out);
+    if ((size == sizeof(DIMOUSESTATE) || size == sizeof(DIMOUSESTATE2)) && SUCCEEDED(hr) && out) {
+        static void* mouse = nullptr; static ULONGLONG at = 0; const ULONGLONG now = GetTickCount64();      // one mouse only: each device tells of the same turn
+        if (mouse != dev && now - at > 1000) mouse = dev;
+        if (mouse == dev) at = now;
+        LONG& turned = ((DIMOUSESTATE*)out)->lZ;
+        if (turned && (LONGLONG)now < g_wheelTill) { if (mouse == dev && !g_hold) InterlockedExchangeAdd(&g_wheel, turned); turned = 0; }
+    }
     if (g_hold && SUCCEEDED(hr) && out && (size == sizeof(DIMOUSESTATE) || size == sizeof(DIMOUSESTATE2) || size == 256)) { memset(out, 0, size); InterlockedIncrement(&g_held); }
     return hr;
 }
 HRESULT STDMETHODCALLTYPE OnData(void* dev, DWORD each, DIDEVICEOBJECTDATA* out, DWORD* count, DWORD flags) {
     const Table* const t = Of(dev); if (!t) return E_FAIL;
     const HRESULT hr = t->data(dev, each, out, count, flags);
-    if (!g_hold || FAILED(hr) || !out || !count || each < sizeof(DIDEVICEOBJECTDATA)) return hr;
+    if (FAILED(hr) || !out || !count || each < sizeof(DIDEVICEOBJECTDATA) || !g_hold) return hr;
     DWORD n = 0;                        // only what is let go (a zero) is still told, so nothing stays down
     for (DWORD i = 0; i < *count; i++) {
         const DIDEVICEOBJECTDATA* const d = (const DIDEVICEOBJECTDATA*)((BYTE*)out + (size_t)i * each);
@@ -199,6 +217,8 @@ void HookDevices() {
 }
 } // namespace
 
+void TakeWheel() { InterlockedExchange64(&g_wheelTill, (LONGLONG)GetTickCount64() + 250); }
+long Wheel() { return g_wheel; }
 void HoldInput(bool hold) { InterlockedExchange(&g_hold, hold); }
 
 void Install(U64 exeBase, void (*log)(const char*, ...)) {
@@ -220,6 +240,7 @@ void Poll() {
     static LONG fitted = 0, w = 0, h = 0, held = 0, faults = 0; if (!g_log) return;
     if (fitted != g_fitted || w != g_isW || h != g_isH || faults != g_faults) { fitted = g_fitted; w = g_isW; h = g_isH; faults = g_faults; g_log("window: borderless %d x %d, frame taken off %ld times, %ld frames, %ld faults", w, h, fitted, g_frames, faults); }
     static LONG away = 0; if (away != g_putAway) { away = g_putAway; g_log("mouse: the pointer was still on screen in play and has been put away (%ld times)", away); }
+    static LONG ran = 0; if (ran != g_ranOn) { ran = g_ranOn; g_log("mouse: the game was still asking for a pointer it has, and has been told (%ld times)", ran); }
     static LONG stuck = 0; if (stuck != g_stuck) { stuck = g_stuck; g_log("mouse: the pointer has been in the middle of the screen for 3 s (wanted %lX, answer %ld, free %lX, menu %lu)", g_stuckIs[0], (long)g_stuckIs[1], g_stuckIs[2], g_stuckIs[3]); }
     static ULONGLONG at = 0; if (held != g_held && GetTickCount64() - at > 5000) { at = GetTickCount64(); held = g_held; g_log("mouse: %ld presses and moves kept from the game", held); }
 }

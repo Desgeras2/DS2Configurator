@@ -1,7 +1,7 @@
 . "$PSScriptRoot\env.ps1"
 $t="$PSScriptRoot\build\ui"; New-Item -ItemType Directory -Force "$t\obj","$t\mods" | Out-Null
 cl /nologo /LD /std:c++17 /O2 /MT /EHsc /D_CRT_SECURE_NO_WARNINGS "/I$src" "$PSScriptRoot\fakeloader.cpp" "/Fo$t\obj\\" "/Fe$t\d3d11.dll" | Select-String 'error'
-$s=@("$PSScriptRoot\main_test.cpp","$PSScriptRoot\menu_test.cpp","$src\firstperson.cpp","$src\guarded.cpp","$src\hud.cpp","$src\window.cpp","$src\controls.cpp","$src\mana.cpp")+('inflate','dcx','bnd','aes','ds2archive'|%{"$src\files\$_.cpp"})
+$s=@("$PSScriptRoot\main_test.cpp","$PSScriptRoot\menu_test.cpp","$src\firstperson.cpp","$src\guarded.cpp","$src\hud.cpp","$PSScriptRoot\window_test.cpp","$src\controls.cpp","$src\mana.cpp","$src\keycaps.cpp","$src\prompts.cpp")+('inflate','dcx','bnd','aes','ds2archive'|%{"$src\files\$_.cpp"})
 cl /nologo /LD /MP /std:c++17 /O2 /MT /EHsc /DUNICODE /D_UNICODE "/I$src" @s "/Fo$t\obj\\" "/Fe$t\mods\DS2Configurator.dll" user32.lib advapi32.lib /link "/DEF:$src\dinput8.def" "/OUT:$t\mods\DS2Configurator.dll" "/MAP:$t\mod.map" | Select-String 'error'
 cl /nologo /LD /MT "$PSScriptRoot\fakepad.cpp" "/Fo$t\obj\\" "/Fe$t\XINPUT1_3.dll" /link "/DEF:$PSScriptRoot\fakepad.def" "/IMPLIB:$t\pad.lib" | Select-String error
 cl /nologo /std:c++17 /O2 /MT /EHsc "$PSScriptRoot\uitest.cpp" "$t\pad.lib" "/Fo$t\obj\\" "/Fe$t\uitest.exe" | Select-String 'error'
