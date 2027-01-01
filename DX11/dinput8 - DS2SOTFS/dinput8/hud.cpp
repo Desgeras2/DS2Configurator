@@ -87,6 +87,7 @@ typedef U64(*CreateFn)(BYTE*, void*, void*, unsigned, unsigned, int);
 typedef void(*UpdateFn)(BYTE*, float);
 CreateFn g_create = nullptr; UpdateFn g_update = nullptr;
 
+volatile LONG g_canThree = 0; bool Three() { return spellMana && g_canThree; }
 float Sane(float v, float lo, float hi, float otherwise) { return v >= lo && v <= hi ? v : otherwise; }     // not a number: otherwise
 
 // FeSceneTestCharaMaking. The game makes it as the character creator opens and destroys
@@ -158,34 +159,37 @@ void Bars(BYTE* root) { BYTE* const p = Under(root, false, BARS_IN); if (p && Un
 
 // ---- health and stamina ----
 // Under the root of their scene lies sprite 46, whose timeline brings both bars in and takes them away: it
-// moves and fades the place of sprite 45, which holds the pieces of both. These five are stamina's: frame,
-// what is empty, what was just lost, what is left, and its end. Everything a sprite holds, masks too, goes
-// by its matrix.
-const int BARS_OUTER = 46, BARS_INNER = 45, STAMINA[5] = { 11, 17, 21, 24, 33 };
+// moves and fades the place of sprite 45, which holds the pieces of both. The first five are stamina's: frame,
+// what is empty, what was just lost, what is left, and its end. The other five are the same of health.
+// Everything a sprite holds, masks too, goes by its matrix.
+const int BARS_OUTER = 46, BARS_INNER = 45, PIECES[10] = { 11, 17, 21, 24, 33, 14, 18, 27, 30, 36 };
 volatile LONG g_lowFound = 0, g_lowMissing = 0;
-bool Lower() { return spellMana && manaSecond; }
-U64 OnStamina(BYTE* picture, float dt, int changed, float* matrix) {
-    static BYTE* seen[8] = {}; static bool was[8] = {}; const bool low = Lower(); int at = 0; while (at < 7 && seen[at] != picture && seen[at]) ++at;
-    if (seen[at] != picture || was[at] != low) { seen[at] = picture; was[at] = low; changed |= 7; }
-    if (!low || !matrix) return g_picture(picture, dt, changed, matrix);
-    alignas(16) float m[16]; memcpy(m, matrix, 48); m[3] += m[1] * MANA_BAR; m[7] += m[5] * MANA_BAR; return g_picture(picture, dt, changed, m);
+bool Lower() { return Three() && manaSecond; }
+U64 OnPiece(BYTE* picture, float dt, int changed, float* matrix) {
+    static BYTE* seen[16] = {}; static float was[16] = {}; const int id = IdOf(picture, 0x48); bool stamina = false; for (int i = 0; i < 5; ++i) stamina |= PIECES[i] == id;
+    const float by = !Three() ? 0 : stamina && Lower() ? MANA_BAR / 2 : -MANA_BAR / 2; int at = 0; while (at < 15 && seen[at] != picture && seen[at]) ++at;
+    if (seen[at] != picture || was[at] != by) { seen[at] = picture; was[at] = by; changed |= 7; }
+    if (!by || !matrix) return g_picture(picture, dt, changed, matrix);
+    alignas(16) float m[16]; memcpy(m, matrix, 48); m[3] += m[1] * by; m[7] += m[5] * by; return g_picture(picture, dt, changed, m);
 }
-// What holds the bars on the left is one picture of shape 37, down to a prong under stamina. There is to
-// be one under the lowest bar only, so with an MP bar the picture ends above it (119 of its sheet, not
-// 128) and the menu draws the rest (ManaBar). + 0x50 of a shape: where its pictures are, + 0x58: what of
-// the sheet they show, both left, top, right, bottom; it draws from these two every frame.
-const int HOLDER = 37; volatile LONG g_heldFound = 0;
+// What holds the bars on the left is shape 37, two pictures of the bars' sheet over each other: the ring with
+// the piece beside it, and a bracket. Both are as high as two bars. With three the game draws the ring alone (to
+// 84 of the sheet, not 102.75) and none of the bracket, and the menu draws the rest, a bar taller (ManaBar).
+// + 0x50 of a shape: where its pictures are, + 0x58: what of the sheet they show, both left, top, right, bottom;
+// it draws from these two every frame.
+const int HOLDER = 37; const float RING = 84, BESIDE = 102.75f, BRACKET = 25.85f; volatile LONG g_heldFound = 0;
 void Holder(BYTE* inner) {
-    BYTE* const p = Under(inner, true, HOLDER); if (!p) return; const int n = (*(const unsigned short**)(p + 0x40))[1]; float* const at = *(float**)(p + 0x50), *const on = *(float**)(p + 0x58); if (!at || !on) return;
-    for (int i = 0; i < n && i < 8; ++i) { float* const a = at + 4 * i, *const o = on + 4 * i; if (o[0] != 0 || o[1] != 84 || a[1] != 84 || (o[3] != 128 && o[3] != 119)) continue;
-        const float to = spellMana ? 119.f : 128.f; if (o[3] != to) { a[3] = o[3] = to; InterlockedIncrement(&g_heldFound); } return; }
+    BYTE* const p = Under(inner, true, HOLDER); if (!p) return; const int n = (*(const unsigned short**)(p + 0x40))[1]; float* const at = *(float**)(p + 0x50), *const on = *(float**)(p + 0x58); if (!at || !on || n != 2) return;
+    const auto same = [](float a, float b) { return fabsf(a - b) < .01f; }; const bool three = Three();
+    if (!same(on[1], 84) || !same(on[3], 128) || !same(at[1], 84) || (!same(on[2], BRACKET) && on[2] != 0) || !same(on[5], 0) || !same(at[5], 0) || (!same(on[6], BESIDE) && on[6] != RING)) return;
+    const float bracket = three ? 0 : BRACKET, ring = three ? RING : BESIDE; if (on[2] == bracket && on[6] == ring) return;
+    at[2] = on[2] = bracket; at[6] = on[6] = ring; InterlockedIncrement(&g_heldFound);
 }
 BYTE* BarsIn(BYTE* root, BYTE** place = nullptr) { BYTE* const outer = Under(root, false, BARS_OUTER); return Under(outer ? outer : root, false, BARS_INNER, place); }
-void Stamina(BYTE* root) {
-    if (!spellMana && !g_lowFound && !g_heldFound) return;
-    BYTE* const inner = BarsIn(root); if (!inner) { if (*(BYTE**)(root + 0x38) && Lower()) g_lowMissing = 1; return; }
-    Holder(inner); if (!Lower() && !g_lowFound) return;
-    for (const int id : STAMINA) { BYTE* const p = Under(inner, false, id); if (p && Take(p, g_lowTable, &OnStamina)) InterlockedIncrement(&g_lowFound); }
+void Pieces(BYTE* root) {
+    if (!Three() && !g_lowFound && !g_heldFound) return;
+    BYTE* const inner = BarsIn(root); if (!inner) { if (*(BYTE**)(root + 0x38) && Three()) g_lowMissing = 1; return; }
+    Holder(inner); for (const int id : PIECES) { BYTE* const p = Under(inner, false, id); if (p && Take(p, g_lowTable, &OnPiece)) InterlockedIncrement(&g_lowFound); }
 }
 // Where the game has the two bars right now on their way in or out, and how solid: for the MP bar, which goes along.
 // Read after the game's own update, so it is what this frame shows. Both in one piece: the menu draws on another thread.
@@ -207,10 +211,10 @@ BYTE* Move(BYTE* control, float dt, bool& shown) {        // the root of the two
         BYTE* const root = RootOf(s, control); if (!root) continue;
         if (s.element == BARS) { Bars(root); return nullptr; }
         if ((s.element == HEALTH || s.element == EQUIPMENT || s.element == SOULS) && *(int*)(*(BYTE**)(s.owner + 8) + 0x18) <= 0 && root[0x88]) g_shownMs = (LONG64)GetTickCount64();
-        if (s.table == HEALTH_TABLE) { shown = *(int*)(*(BYTE**)(s.owner + 8) + 0x18) <= 0 && root[0x88]; if (shown) g_barsMs = (LONG64)GetTickCount64(); if (auto* const with = g_with) with(dt); Stamina(root); }
+        if (s.table == HEALTH_TABLE) { shown = *(int*)(*(BYTE**)(s.owner + 8) + 0x18) <= 0 && root[0x88]; if (shown) g_barsMs = (LONG64)GetTickCount64(); if (auto* const with = g_with) with(dt); Pieces(root); }
         float* const m = (float*)(root + 0x50);
         if (root != s.root || memcmp(m, s.mine, 48)) { memcpy(s.base, m, 48); s.root = root; g_anchor[s.element] = root[0x31] | 0x100; }
-        float k, x, y, to[12]; Placed(s.element, k, x, y); if (spellMana && s.element == HEALTH && s.table != HEALTH_TABLE) y += MANA_BAR * k;
+        float k, x, y, to[12]; Placed(s.element, k, x, y); if (Three() && s.element == HEALTH && s.table != HEALTH_TABLE) y += MANA_BAR / 2 * k;
         for (int i = 0; i < 4; i++) { to[i] = s.base[i] * k; to[4 + i] = s.base[4 + i] * k; to[8 + i] = s.base[8 + i]; }
         to[3] += x; to[7] += y;
         if (memcmp(to, m, 48)) { memcpy(m, to, 48); root[0x30] |= 7; InterlockedIncrement(&g_writes); }
@@ -242,7 +246,7 @@ void Placed(int i, float& k, float& x, float& y) {
     // the point keeps its distance to its edges, times the margin; the rest grows from there
     const float px = e.ex < 0 ? e.px * m : e.ex > 0 ? 1280 - (1280 - e.px) * m : e.px, py = e.ey < 0 ? e.py * m : e.ey > 0 ? 720 - (720 - e.py) * m : e.py;
     x = px - e.px * k + Sane(hudX[i], -1280, 1280, 0); y = py - e.py * k + Sane(hudY[i], -720, 720, 0);
-    if (i == EFFECTS && spellMana) y += MANA_BAR * k;
+    if (i == EFFECTS && Three()) y += MANA_BAR / 2 * k;
 }
 
 static void Fit(int i, float W, float H, float& ox, float& oy, float& ux, float& uy) {
@@ -286,6 +290,7 @@ bool BarsAt(float& x, float& alpha) {
     const LONG64 as = g_way; Way w; memcpy(&w, &as, 8); x = w.x; alpha = w.alpha; return BarsShown() && alpha > 0;
 }
 bool StaminaLow() { return Lower() && g_lowFound; }
+void Three(bool ready) { g_canThree = ready; }
 void OnBars(void (*with)(float)) { g_with = with; }
 void Remove() { for (Hooks::Patch& p : g_patch) Hooks::Take(p); }
 
@@ -295,8 +300,8 @@ void Poll() {
     if (!g_log || now - at < 5000) return; at = now;
     for (int i = 0; i < COUNT; i++) if (g_anchor[i] && was[i] != g_anchor[i]) { was[i] = g_anchor[i]; g_log("hud: %s placed (made %ld times, anchor %02lX)", ELEMENTS[i].name, g_found[i], g_anchor[i] & 0xFF); }
     static LONG bars = 0; if (bars != g_barsHidden + g_barsShown) { bars = g_barsHidden + g_barsShown; g_log("letterbox: found %ld times, hidden %ld updates, shown %ld", g_barsFound, g_barsHidden, g_barsShown); }
-    static LONG low = 0; if (low != g_lowFound) { low = g_lowFound; g_log("hud: the MP bar is above stamina, %ld pieces of it moved", low); }
-    static bool told = false; if (g_lowMissing && !g_lowFound && !told) { told = true; g_log("hud: the pieces of the stamina bar are not where they should be - it stays, under the MP bar"); }
+    static LONG low = 0; if (low != g_lowFound) { low = g_lowFound; g_log("hud: three bars, %ld pieces of the game's two are placed for them, what holds them changed %ld times", low, g_heldFound); }
+    static bool told = false; if (g_lowMissing && !g_lowFound && !told) { told = true; g_log("hud: the pieces of the bars are not where they should be - they stay"); }
     if (g_writes != wrote) { wrote = g_writes; g_log("hud: scale %.2f, margin %.2f | %ld moves in %ld updates, %ld faults", hudScale, hudMargin, wrote, g_updates, g_faults); }
 }
 } // namespace Hud

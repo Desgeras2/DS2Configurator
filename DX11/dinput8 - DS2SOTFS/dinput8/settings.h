@@ -20,6 +20,7 @@ extern bool  jumpAnytime;                              // the jump button is eno
 extern bool  swimming, crouching, crouchCamera, realJumping;          // DS2Campaigns.dll asks for them
 extern int   crouchKey;
 extern int   buttonPrompts;                             // prompts.h: 0 what he used last, 1 the controller's, 2 keys
+extern bool  fpsCounter;                               // in play and in the level editor
 extern int   firstPersonToggleKey, menuKey;
 extern int   kickKey, hotkey[8], hotkeyItem[8];         // a key each, and the item or spell it selects (0 none)
 extern int   keyboardSense;                             // the mouse sensitivity a new save gets, 0 to 100 as the game counts

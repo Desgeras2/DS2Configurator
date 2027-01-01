@@ -33,6 +33,7 @@
 #include "files/bnd.h"
 #include "files/ds2archive.h"
 #include "settings.h"
+#include "hud.h"
 
 namespace gameart {
 using souls::Bytes;
@@ -95,7 +96,7 @@ inline void Texel(const Sheet& s, int x, int y, BYTE* o) {                  // r
 // ---- pictures ----------------------------------------------------------------
 enum Id { kWindow, kSideRule, kFootRule, kPlate, kPlateMid, kBoxLine, kBoxSide, kArrow, kArrowGlow, kTrack, kFill, kGlow,
           kSlot, kSlotGlow, kStripEnd, kHelp, kHelpMid, kTitleIcon, kPointer, kCam, kBody, kHand, kHud, kBag, kQuill, kKeys,
-          kBtnA, kBtnB, kBtnLB, kBtnRB, kBtnPad, kSight, kBars, kCount };
+          kBtnA, kBtnB, kBtnLB, kBtnRB, kBtnPad, kSight, kBars, kClasp, kCount };
 struct Piece { int w = 0, h = 0; std::vector<BYTE> px; LoaderSprite sprite = 0; bool made = false; };
 
 // ---- letters -----------------------------------------------------------------
@@ -146,6 +147,26 @@ inline void Bars(Piece& p, const Sheet& s) {
     for (int y = 106; y < 124; ++y) for (int x = 34; x < 96; ++x) {
         BYTE* const o = &p.px[((size_t)y * p.w + x) * 4]; const float lo = min(o[0], min(o[1], o[2])), over = max(o[0], max(o[1], o[2])) - lo, most = o[3];
         o[0] = (BYTE)min(most, lo * 0.8f + over * 0.15f); o[1] = (BYTE)min(most, lo * 0.95f + over * 0.62f); o[2] = (BYTE)min(most, lo * 1.05f + over * 1.75f);
+    }
+}
+
+// What holds the bars at the left, for three of them: the piece beside the ring (from 84 of the sheet on) and
+// the bracket over it, as shape 37 of l01_01_hp.flo lays them on each other, taller by one bar about the middle
+// of the bars. The prongs and the lines keep their thickness: only what is between them is drawn out, and the arms
+// at the ring lead into it. CLASP is where, in the 1280 x 720 the game lays its HUD out on; three dots to a unit.
+// The picture has one unit more at its left, which is not drawn: there it meets the ring without a seam.
+const float CLASP[4] = { 173.25f, 56, 209.25f, 118 }, CLASP_MIDDLE = 85.2f;
+inline void Clasp(Piece& p, const Sheet& s, float more) {
+    const int k = 3; p.w = (int)((CLASP[2] - CLASP[0] + 1) * k); p.h = (int)((CLASP[3] - CLASP[1]) * k); p.px.assign((size_t)p.w * p.h * 4, 0);
+    const auto at = [&](float u, float v, float* o) {                           // between four dots of the sheet, times how solid each is
+        u -= .5f; v -= .5f; const int x = (int)floorf(u), y = (int)floorf(v); const float fx = u - x, fy = v - y; for (int n = 0; n < 4; ++n) o[n] = 0;
+        for (int i = 0; i < 4; ++i) { BYTE c[4]; Texel(s, x + (i & 1), y + (i >> 1), c); const float w = (i & 1 ? fx : 1 - fx) * (i >> 1 ? fy : 1 - fy); for (int n = 0; n < 4; ++n) o[n] += w * (n < 3 ? c[n] * c[3] / 255.0f : c[3]); }
+    };
+    for (int y = 0; y < p.h; ++y) for (int x = 0; x < p.w; ++x) {
+        const float X = CLASP[0] - 1 + (x + .5f) / k, away = CLASP[1] + (y + .5f) / k - CLASP_MIDDLE; float in = max(0.0f, min(1.0f, (X - CLASP[0]) / 7)); in = in * in * (3 - 2 * in);
+        const float half = 13, push = more / 2 * in, Y = CLASP_MIDDLE + (fabsf(away) <= half + push ? away * half / (half + push) : away > 0 ? away - push : away + push);
+        float a[4] = {}, b[4] = {}; const float u0 = X - 89.25f, u1 = X - 183.2f, v1 = Y + 22.8f; if (u0 < 102.75f) at(u0, Y - 43.1f, a); if (u1 >= 0 && u1 < 25.85f && v1 >= 84.5f && v1 < 128) at(max(u1, .5f), v1, b);
+        for (int n = 0; n < 4; ++n) p.px[((size_t)y * p.w + x) * 4 + n] = (BYTE)min(255.0f, b[n] + a[n] * (1 - b[3] / 255) + .5f);
     }
 }
 
@@ -228,7 +249,7 @@ inline void ReadInto(Set& r) {
     }
     Cut(p[kBtnA], btn, 84, 0, 110, 26); Cut(p[kBtnB], btn, 56, 0, 82, 26); Cut(p[kBtnRB], btn, 168, 0, 198, 26); Cut(p[kBtnLB], btn, 228, 0, 258, 26); Cut(p[kBtnPad], btn, 112, 0, 138, 26);
     if (haveSight) Sight(p[kSight], sight, 72); else Log("menu: the bow's sight was not found - no reticle");
-    if (haveBars) Bars(p[kBars], bars); else Log("menu: the picture of the bars was not found - no MP bar");
+    if (haveBars) { Bars(p[kBars], bars); Clasp(p[kClasp], bars, Hud::MANA_BAR); } else Log("menu: the picture of the bars was not found - no MP bar");
     r.ok = true;
 }
 inline volatile LONG g_ready = 0;

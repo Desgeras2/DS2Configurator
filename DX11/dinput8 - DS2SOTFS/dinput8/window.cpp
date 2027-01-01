@@ -162,6 +162,9 @@ void FixClicks(bool on) {
 //
 // The wheel is read by the game from the state of the mouse (0xF074E2: 20 bytes, the
 // wheel's turn since the last time at +8), and is taken out of there while it is ours.
+// And it comes a second time, as a message to its window: 0xB08EF0 (pad, message) adds
+// that up at pad + 0x224, and 0xB09F21 makes the next item or weapon out of it. One call
+// leads there, 0xB084C9. So while it is ours, what is added up there stays as it was.
 volatile LONG g_held = 0, g_wheel = 0; volatile LONGLONG g_wheelTill = 0;
 typedef HRESULT(STDMETHODCALLTYPE* StateFn)(void*, DWORD, void*);
 typedef HRESULT(STDMETHODCALLTYPE* DataFn)(void*, DWORD, DIDEVICEOBJECTDATA*, DWORD*, DWORD);
@@ -193,6 +196,11 @@ HRESULT STDMETHODCALLTYPE OnData(void* dev, DWORD each, DIDEVICEOBJECTDATA* out,
         n++;
     }
     *count = n; return hr;
+}
+const U64 TOLD = 0xB084C9, TELLS = 0xB08EF0; const int TURNED = 0x224; Hooks::Patch g_told = {}; volatile LONG g_kept = 0;
+void OnMessage(BYTE* pad, const int* what) {
+    const LONG was = *(LONG*)(pad + TURNED); ((void (*)(BYTE*, const int*))(g_exe + TELLS))(pad, what);
+    if (*(LONG*)(pad + TURNED) != was && (g_hold || (LONGLONG)GetTickCount64() < g_wheelTill)) { *(LONG*)(pad + TURNED) = was; InterlockedIncrement(&g_kept); }
 }
 const GUID kMouse = { 0x6F1D2B60, 0xD5A0, 0x11CF, { 0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00 } }, kKeys = { 0x6F1D2B61, 0xD5A0, 0x11CF, { 0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00 } };
 const GUID kWide = { 0xBF798031, 0x483A, 0x4DA2, { 0xAA,0x99,0x5D,0x64,0xED,0x36,0x97,0x00 } }, kAnsi = { 0xBF798030, 0x483A, 0x4DA2, { 0xAA,0x99,0x5D,0x64,0xED,0x36,0x97,0x00 } };
@@ -229,16 +237,18 @@ void Install(U64 exeBase, void (*log)(const char*, ...)) {
     if (g_log) g_log("window: borderless %s, double click fix %s, screen %d x %d%s", ok ? "ready" : "NOT ready", g_clickKnown ? "ready" : "NOT ready",
                      GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), IsProcessDPIAware() ? "" : " (scaled)");
     HookDevices();
+    const bool told = Hooks::PutCall(g_told, g_exe + TOLD, g_exe + TELLS, (void*)&OnMessage, Hooks::RoomNear(g_exe + TOLD)); if (g_log) g_log("mouse: the wheel's messages %s", told ? "are minded" : "are NOT minded, and it goes on changing items");
     FixClicks(doubleClickFix);
 }
 void Remove() {
-    Hooks::Take(g_patch); FixClicks(false);
+    Hooks::Take(g_patch); Hooks::Take(g_told); FixClicks(false);
     for (int i = 0; i < g_tableN; i++) { void** const t = g_tables[i].at; if (t[9] == (void*)&OnState && t[10] == (void*)&OnData) { void* const was[2] = { (void*)g_tables[i].state, (void*)g_tables[i].data }; Hooks::Write(&t[9], was, sizeof was); } }
 }
 void Poll() {
     FixClicks(doubleClickFix);
     static LONG fitted = 0, w = 0, h = 0, held = 0, faults = 0; if (!g_log) return;
     if (fitted != g_fitted || w != g_isW || h != g_isH || faults != g_faults) { fitted = g_fitted; w = g_isW; h = g_isH; faults = g_faults; g_log("window: borderless %d x %d, frame taken off %ld times, %ld frames, %ld faults", w, h, fitted, g_frames, faults); }
+    static LONG kept = 0; if (!kept && g_kept) { kept = g_kept; g_log("mouse: the wheel turned something of ours, and no item"); }
     static LONG away = 0; if (away != g_putAway) { away = g_putAway; g_log("mouse: the pointer was still on screen in play and has been put away (%ld times)", away); }
     static LONG ran = 0; if (ran != g_ranOn) { ran = g_ranOn; g_log("mouse: the game was still asking for a pointer it has, and has been told (%ld times)", ran); }
     static LONG stuck = 0; if (stuck != g_stuck) { stuck = g_stuck; g_log("mouse: the pointer has been in the middle of the screen for 3 s (wanted %lX, answer %ld, free %lX, menu %lu)", g_stuckIs[0], (long)g_stuckIs[1], g_stuckIs[2], g_stuckIs[3]); }

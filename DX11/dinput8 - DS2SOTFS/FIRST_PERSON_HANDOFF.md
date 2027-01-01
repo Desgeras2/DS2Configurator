@@ -1,6 +1,34 @@
 # DS2 SOTFS first person - handoff (2026-09-25)
 
-## Key prompts, hands, screen shake, December 31, 2026, last (newest)
+## Calmer arms, lower hands, every swing with him, December 31, 2026, night, last of all (newest)
+
+INSTALLED as `DS2Configurator.dll` D62700F3, `Early\DS2ConfiguratorEarly.dll` 6FE120C7 (backup `Documents\Mod Backups\DS2 2026-12-31 before arms lower and swings fixed`). NOT PLAYED since, not committed. All eight tests pass.
+
+- **Weapons point higher**, great ones too. The user on it: *"the tilt looks much better now"*. Keep it.
+- **His arms move less** while he walks (`EVEN_*`), and what the settings of the viewmodel say is what happens.
+- The user on that build: *"the arms are too high. he's also not attacking correctly anymore. he's just twisting h is arm"*. The hands rest lower (`REST_DOWN`, `UPPER_DOWN`), and the arms go with every attack again, also locked on. The log says `arms: an attack, they go with it after N ms`, or that nothing took him within 700 ms: read that first if he still does not swing.
+- In the source only: one more bit for the Campaigns DLL (32) says that first person is on, for its new jump from standing.
+## Weapons point up, December 31, 2026, night, last
+
+INSTALLED as `DS2Configurator.dll` A47FB312, `Early\DS2ConfiguratorEarly.dll` 63EB0982 (were CE36AEAD, E955F8A0; backup `Documents\Mod Backups\DS2 2026-12-31 before higher weapons`). NOT PLAYED, not committed. All eight tests pass.
+
+The user, on the build with 65 degrees: *"They still weren't tilted enough up last time I played"*.
+
+- **What a hand has out was guessed** from its three slots; with different sorts in them (a sword and a bow, a sword and a shield) it was "not known", and the blade stayed as low as the game has it until the hand was used. Now it is read: [player+378] the game's ChrAsmCtrl, [+28] of it the slots out (+14 right, +18 left) and the items (+50, 72 bytes each, the right hand's three first). `ItemOut` in `firstperson.cpp`. Whether that is what the user had is not known: the log did not say.
+- `First Person Weapon Angle` is 80 as it comes (was 65), and goes up to 90.
+- The log always writes `hands:` lines now: what each hand holds and how far up it points. Read them first if it is still too low. What rests on his shoulder, pointing behind him, is still left as it is.
+
+## Three bars, keys one can read, lifegem, menus, December 31, 2026, night
+
+INSTALLED as `DS2Configurator.dll` CE36AEAD, `Early\DS2ConfiguratorEarly.dll` E955F8A0 (were F3985430, 82916A33; backup `Documents\Mod Backups\DS2 2026-12-31 before smooth nights and stairs`). NOT PLAYED, not committed. All eight tests pass outside the game.
+
+- **Three bars:** the game's own bars move up or down by half a bar and the MP bar takes the place that is left, so the three stand centered. The piece that holds them is the game's own, taller by one bar, its ends as they were (`Clasp` in `gameart.h`; `OnPiece` in `hud.cpp`). With the MP bar off all is the game's.
+- **Keys:** larger letters that stand out from the plate (`keycaps.cpp`).
+- **Recommended controls** (version 4): in menus R removes and Q goes back; Auto-Target is turned off through the game's own setter. Whoever has our older set gets the new one by itself; bindings of one's own are not touched.
+- **Lifegem and what is held like it** is seen in the hand and crushed in front of the eyes in first person, with its light (`PlaceGlow` in `firstperson.cpp`; `runarm`).
+- **Mouse wheel on the boat, and with V held:** the game reads the wheel in another way too, which still got it; it no longer does (`window.cpp`).
+
+## Key prompts, hands, screen shake, December 31, 2026, last
 
 INSTALLED as `DS2Configurator.dll` F3985430, `Early\DS2ConfiguratorEarly.dll` 82916A33 (were FB7300C1, 170B36FE; backup `Documents\Mod Backups\DS2 2026-12-31 before keyboard prompts`). NOT PLAYED. All tests pass outside the game (`runkeys` and `runprompts` are new).
 

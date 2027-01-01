@@ -13,6 +13,7 @@ E int CampaignsMenu_Chosen() { return -1; }
 E void CampaignsMenu_Play(int i) { T_play = i; }
 E int CampaignsMenu_Edit(int i) { T_edit = i; return Opens(); }
 E int T_editing = 0; E int CampaignsMenu_Editing() { return T_editing; }
+E int T_open = 0; E int CampaignsMenu_Open() { return T_open; }
 E int CampaignsMenu_New() { ++T_new; return Opens(); }
 E const char* CampaignsMenu_Status() { return g_say; }
 // the editor's keys: two groups, and Undo is held with Ctrl

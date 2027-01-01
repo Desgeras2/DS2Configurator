@@ -572,13 +572,13 @@ void ViewmodelPage() {
     Steps("Weapon Sway", { &firstPersonSway, "First Person Sway" }, 100, 0, 400, 10, "%", "Intensity of weapon movement when turning.");
     Steps("Vertical Tracking", { &firstPersonArmFollow, "First Person Arm Follow" }, 100, 0, 100, 5, "%", "How closely the viewmodel follows when looking up and down.");
     Steps("Wrist Rotation Limit", { &firstPersonWristBend, "First Person Wrist Bend" }, 1, 0, 90, 5, "\x7F", "Maximum wrist rotation. Lower values point weapons forward.");
-    Steps("Weapon Angle", { &weaponTilt, "First Person Weapon Angle" }, 1, -20, 80, 5, "\x7F", "How far up weapons point while you are not attacking.");
+    Steps("Weapon Angle", { &weaponTilt, "First Person Weapon Angle" }, 1, -20, 90, 5, "\x7F", "How far up weapons point while you are not attacking.");
     Steps("Dual-Wield Spacing", { &dualWieldSpacing, "First Person Dual Wield Spacing" }, 100, 30, 90, 2, " cm", "Distance between your hands when dual-wielding.");
     Steps("Dual-Wield Angle", { &dualWieldAngle, "First Person Dual Wield Angle" }, 1, -30, 30, 1, "\x7F", "Angles both weapons inward or outward when dual-wielding.");
     if (Button("Restore Defaults", "Restore", "Restores the default viewmodel settings.")) {
         Set({ &viewmodelFOV, "First Person Viewmodel FOV" }, -1.0f); Set({ &viewmodelRight, "First Person Hands Right" }, 0); Set({ &viewmodelUp, "First Person Hands Up" }, 0); Set({ &viewmodelForward, "First Person Hands Forward" }, 0);
         Set({ &firstPersonSway, "First Person Sway" }, 1.0f); Set({ &firstPersonArmFollow, "First Person Arm Follow" }, 0.8f); Set({ &firstPersonWristBend, "First Person Wrist Bend" }, 25.0f);
-        Set({ &dualWieldSpacing, "First Person Dual Wield Spacing" }, 0.58f); Set({ &dualWieldAngle, "First Person Dual Wield Angle" }, 8.0f); Set({ &weaponTilt, "First Person Weapon Angle" }, 65.0f);
+        Set({ &dualWieldSpacing, "First Person Dual Wield Spacing" }, 0.58f); Set({ &dualWieldAngle, "First Person Dual Wield Angle" }, 8.0f); Set({ &weaponTilt, "First Person Weapon Angle" }, 80.0f);
     }
 }
 void HudPage() {
@@ -587,6 +587,7 @@ void HudPage() {
     if (Button("HUD Layout", "Edit", "Move each HUD element anywhere on screen.")) g_layout = true;
     if (Toggle("MP Bar", &spellMana, "Spells cost MP instead of having castings. Herbs and bonfires restore it, attunement raises it.")) SettingChanged("MP Bar");
     if (Toggle("MP Above Stamina", &manaSecond, "Health, MP, stamina from top to bottom. Off: health, stamina, MP.")) SettingChanged("MP Bar Above Stamina");
+    if (Toggle("FPS Counter", &fpsCounter, "Shows frames per second in the game and in the level editor.")) SettingChanged("FPS Counter");
     if (Button("Restore Defaults", "Restore", "Restores the original HUD size and layout.")) {
         Set({ &hudScale, "HUD Scale" }, 1.0f); Set({ &hudMargin, "HUD Edge Margin" }, 1.0f);
         for (int i = 0; i < Hud::COUNT; ++i) { Set({ &hudX[i], kHudKeys[i].x }, 0); Set({ &hudY[i], kHudKeys[i].y }, 0); }
@@ -623,7 +624,7 @@ void HotkeysPage() {
 void AskPage() {
     Info("Right / Left Weapon Attack", "Left Click / Right Click"); Info("Heavy Attack", "Ctrl + Left or Right Click");
     Info("Two-Hand Weapon", "Left Alt"); Info("Interact / Confirm", "E"); Info("Use Item", "C"); Info("Jump", "Space"); Info("Roll / Sprint", "Left Shift"); Info("Kick", "F");
-    Info("Switch Right / Left Weapon", "Ctrl + Mouse Wheel Up / Down"); Info("Equipment", "Tab"); Info("Back", "Q or Esc"); Info("Mouse Sensitivity", "1 Step Above Lowest");
+    Info("Switch Right / Left Weapon", "Ctrl + Mouse Wheel Up / Down"); Info("Equipment", "Tab"); Info("Back", "Q or Esc"); Info("Remove (in Menus)", "R"); Info("Auto-Target", "Off"); Info("Mouse Sensitivity", "1 Step Above Lowest");
     g_cy += 8; bool done = false;
     if (Button("Use These Controls?", "Yes", "Sets them now and on every new save and campaign.")) { Controls::UseRecommended(); done = true; }
     if (!done && keyboardPreset == 1) {
@@ -693,9 +694,8 @@ void Reticle() {
     const float s = floorf(44 * H / 720 * max(0.25f, min(4.0f, reticleSize)) * 0.5f + 0.5f), x = floorf(W * 0.5f), y = floorf(H * 0.5f);
     Art(gameart::kSight, x - s, y - s, x + s, y + s, Tint(0.9f));
 }
-// The MP bar: the stamina bar of l01_01_hp.flo once more, in its place (hud.cpp puts
-// stamina one bar further down then) or one bar under it, with
-// its own pieces, places and masks. u, v are places on the bars' sheet, x and y the
+// The MP bar: the stamina bar of l01_01_hp.flo once more, between the other two, or under
+// them (hud.cpp makes the room: the three lie about the middle of the two), with its own pieces, places and masks. u, v are places on the bars' sheet, x and y the
 // ones of the 1280 x 720 the game lays its HUD out on; what is outside x0..x1 is cut off.
 struct BarPen {
     float W, H, dx, fade; LoaderSprite s; float down;
@@ -706,10 +706,7 @@ struct BarPen {
         pDrawSpriteUV(px, py, qx, qy, ul / 256, v0 / 128, ur / 256, v1 / 128, s, Tint(a * fade));
     }
 };
-void ManaBar() {
-    // It comes, goes and fades with the game's two: from where they are this frame, and as solid.
-    BarPen d; float length, filled, lost; if (!spellMana || !Hud::BarsAt(d.dx, d.fade) || !Mana::Bar(length, filled, lost) || !gameart::g_ready || !gameart::Ok()) return;
-    d.down = Hud::StaminaLow() ? 0 : Hud::MANA_BAR; d.s = gameart::Get(gameart::kBars, pRegisterSprite); if (!d.s || !Screen(d.W, d.H)) return;
+void Mp(const BarPen& d, float length, float filled, float lost) {
     // the frame: two stretches and the end, moved along behind a mask by how long the bar is
     float t = 1 - length; const float at = 245.3f - 980.8f * t - 2.35f, m0 = 182 - 2.35f, m1 = 1167 - 2.35f;
     d.Piece(140.69f, 44.3f, 220.15f, 57.95f, at - 494.7f, 87.55f, at + 183.1f, 101.2f, m0, m1); d.Piece(140.69f, 44.3f, 220.15f, 57.95f, at + 183.1f, 87.55f, at + 860.8f, 101.2f, m0, m1); d.Piece(190.85f, 44.5f, 256, 58.15f, at + 860.8f, 87.55f, at + 926, 101.2f, m0, m1);
@@ -718,11 +715,30 @@ void ManaBar() {
     t = 1 - lost; const float y = 181.65f - 735.45f * t + c; if (lost > filled) d.Piece(116.01f, 92.1f, 128.01f, 104.8f, 182.6f + c, 87.5f, 1158.5f + c, 100.2f, y, y + (30.67f - 7.66f * t) * 32);
     t = 1 - filled; const float b = 178.55f - 732.35f * t + c; if (filled > 0) d.Piece(36.45f, 109.1f, 92.45f, 121.1f, 182.9f + c, 87.5f, 1164.6f + c, 99.5f, b, b + (30.81f - 7.8f * t) * 32);
     const float o = 1139.2f - 980 * (1 - length) + 2.25f; d.Piece(141.25f, 91, 177.5f, 108.4f, o, 86.05f, o + 36.25f, 103.45f);
-    // what holds the bars on the left: longer by a bar, and its prong under the lowest one only (hud.cpp, Holder)
-    d.down = 0; const float end = 96.2f + Hud::MANA_BAR; d.Piece(0, 106, 25.85f, 119, 174.2f, 83.2f, 200.05f, 96.2f); d.Piece(0, 113, 25.85f, 118, 174.2f, 96.2f, 200.05f, end); d.Piece(0, 119, 25.85f, 128, 174.2f, end, 200.05f, end + 9);
+}
+// The level editor covers the game, and no part of a HUD belongs over it. An older DS2Campaigns.dll only tells while its menu may come up.
+bool InEditor() { static HMODULE had = nullptr; static int (*open)() = nullptr; const HMODULE h = GetModuleHandleA("DS2Campaigns.dll"); if (h != had) { had = h; open = h ? (int (*)())GetProcAddress(h, "CampaignsMenu_Open") : nullptr; if (h && !open) open = (int (*)())GetProcAddress(h, "CampaignsMenu_Editing"); } return open && open(); }
+// Frames a second, counted over half a second each time. In play in the corner at the top right, where the game has nothing; in the editor at the end of the bar at the bottom.
+void FpsCounter(bool editor) {
+    static LARGE_INTEGER each, from; static int frames = 0; static float fps = 0; static LoaderFont font = 0; static int px = 0; if (!fpsCounter) { from.QuadPart = 0; fps = 0; return; }
+    LARGE_INTEGER now; QueryPerformanceCounter(&now); if (!each.QuadPart) QueryPerformanceFrequency(&each); if (!from.QuadPart) { from = now; frames = 0; return; }
+    ++frames; const double s = double(now.QuadPart - from.QuadPart) / each.QuadPart; if (s >= .5) { fps = (float)(frames / s); from = now; frames = 0; }
+    float W, H; if (fps <= 0 || !gameart::g_ready || !gameart::Ok() || !Screen(W, H)) return; const int want = max(12, (int)(20 * H / 1080 + .5f)); if (!font || want != px) { px = want; font = gameart::Font(px, pRegisterSprite, pRegisterFontAtlas); } if (!font) return;
+    char t[24]; sprintf_s(t, "%d FPS", (int)(fps + .5f)); const float k = H / 1080, x = W - 16 * k - Wide(font, t), y = editor ? H - 20 * k - pTextHeightFont(font) * .5f : 12 * k; Say(font, x, y, kText, t);
+}
+void ManaBar() {
+    // It comes, goes and fades with the game's two: from where they are this frame, and as solid.
+    BarPen d; float length, filled, lost; const LoaderSprite clasp = spellMana && gameart::g_ready && gameart::Ok() ? gameart::Get(gameart::kClasp, pRegisterSprite) : 0; Hud::Three(clasp != 0);
+    if (!clasp || !Hud::BarsAt(d.dx, d.fade) || !Screen(d.W, d.H)) return;
+    d.down = Hud::StaminaLow() ? -Hud::MANA_BAR / 2 : Hud::MANA_BAR / 2; d.s = gameart::Get(gameart::kBars, pRegisterSprite); if (d.s && Mana::Bar(length, filled, lost)) Mp(d, length, filled, lost);
+    // what holds the three on the left, over them (gameart.h, Clasp; hud.cpp, Holder)
+    using gameart::CLASP; float l, t, r, b; Hud::Spot(Hud::HEALTH, d.W, d.H, CLASP[0] + d.dx - 9, CLASP[1], l, t); Hud::Spot(Hud::HEALTH, d.W, d.H, CLASP[2] + d.dx - 9, CLASP[3], r, b);
+    pDrawSpriteUV(l, t, r, b, 1 / (CLASP[2] - CLASP[0] + 1), 0, 1, 1, clasp, Tint(d.fade));
 }
 } // namespace
 
+// For DS2Campaigns.dll: its prompts may name a key of their own (prompts.cpp, IsOwn).
+extern "C" __declspec(dllexport) int DS2Configurator_OwnKeys() { return 1; }
 // For the level editor: the menu, or the key that closed it, still has the input.
 extern "C" __declspec(dllexport) int DS2Configurator_MenuOpen() { return g_open || g_blocked; }
 bool MenuTakesKeys() { return g_taken && GetTickCount64() - g_takenAt < 500; }
@@ -734,7 +750,7 @@ extern "C" __declspec(dllexport) void LoaderMod_Init(void*) {
 }
 extern "C" __declspec(dllexport) void LoaderMod_OnDrawUI(void) {
     if (!g_ok) return;
-    gameart::Pump(pRegisterSprite); ManaBar(); Reticle();
+    gameart::Pump(pRegisterSprite); const bool editor = InEditor(); if (!editor) { ManaBar(); Reticle(); } FpsCounter(editor);
     if (!Begin()) return;
     if (g_ask) AskPage(); else if (g_tab == 0) CameraPage(); else if (g_tab == 1) FirstPersonPage(); else if (g_tab == 2) ViewmodelPage(); else if (g_tab == 3) HudPage(); else if (g_tab == 4) HotkeysPage(); else if (g_tab == CAMPAIGNS_TAB && HaveCampaigns()) CampaignsPage(); else SystemPage();
     End();

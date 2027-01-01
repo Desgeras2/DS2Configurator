@@ -7,7 +7,7 @@ cl /nologo /LD /MT "$PSScriptRoot\fakepad.cpp" "/Fo$t\obj\\" "/Fe$t\XINPUT1_3.dl
 cl /nologo /std:c++17 /O2 /MT /EHsc "$PSScriptRoot\uitest.cpp" "$t\pad.lib" "/Fo$t\obj\\" "/Fe$t\uitest.exe" | Select-String 'error'
 cl /nologo /LD /MT /O2 "$PSScriptRoot\fakecampaigns.cpp" "/Fo$t\obj\\" "/Fe$t\DS2Campaigns.dll" | Select-String 'error'
 $g='C:\Program Files (x86)\Steam\steamapps\common\Dark Souls II Scholar of the First Sin\Game'
-Get-Content "$g\DLLMods\DS2Configurator.txt" | ? { $_ -notmatch "^HUD |^Keyboard Preset" } | Set-Content "$t\mods\DS2Configurator.txt" -Encoding ascii; Copy-Item "$t\mods\DS2Configurator.txt" "$t\before.txt" -Force
+Get-Content "$g\DLLMods\DS2Configurator.txt" | ? { $_ -notmatch "^HUD |^First Person Viewmodel FOV|^Keyboard Preset|^Crouch|^Swimming|^Real Jumping" } | Set-Content "$t\mods\DS2Configurator.txt" -Encoding ascii; Copy-Item "$t\mods\DS2Configurator.txt" "$t\before.txt" -Force
 $log="$t\mods\DS2Configurator.log"; if(Test-Path $log){Clear-Content $log}
 $env:DS2CONFIGURATOR_GAME=$g
 & "$t\uitest.exe" "$t\d3d11.dll" "$t\mods\DS2Configurator.dll" "$t"

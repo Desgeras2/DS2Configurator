@@ -86,14 +86,16 @@ struct Font {
 
 // ---- the metal ---------------------------------------------------------------------------
 // From the right bumper's sign (2466), whose left half is a plain plate behind its letters:
-// one color for each line of it, the letters left out, and the edge at its left.
-struct Metal { std::vector<Px> line, edge, side; int top = 0, bottom = 0, h = 0; float unit = 1; Px yellow; };
+// one color for each line of it, the letters left out. A key has it as its edge; its face is
+// the same metal, dark, so that what stands on it is read at a glance. Keys are a little higher
+// than the game's own signs, as high as the line has room for.
+struct Metal { std::vector<Px> line; int top = 0, bottom = 0, h = 0; float unit = 1; Px yellow; };
 static float Light(const Px& p) { return p.r * .3f + p.g * .59f + p.b * .11f; }
 static bool Melt(const Font& f, Metal& m) {
     Pic rb; if (!f.Cut(0x2466, rb) || rb.w < 20 || rb.h < 20) return false; m.h = rb.h;
-    m.line.assign(rb.h, Px()); m.edge.assign(rb.h, Px()); m.side.assign(rb.h, Px()); int top = -1, bottom = -1;
-    for (int y = 0; y < rb.h; y++) { m.edge[y] = rb.get(0, y); m.side[y] = rb.get(1, y); if (m.side[y].a > .75f) { if (top < 0) top = y; bottom = y; } }
-    if (top < 0 || bottom - top < rb.h / 2) return false; m.top = top; m.bottom = bottom; const int n = bottom - top + 1, clean = max(2, n / 7);
+    m.line.assign(rb.h, Px()); int top = -1, bottom = -1;
+    for (int y = 0; y < rb.h; y++) { if (rb.get(1, y).a > .75f) { if (top < 0) top = y; bottom = y; } }
+    if (top < 0 || bottom - top < rb.h / 2) return false; const int n = bottom - top + 1, clean = max(2, n / 7);
     // The lines over and under its letters are the metal alone; between them it goes evenly from one to the other.
     const auto mean = [&](int y) { Px s; float k = 0; for (int x = 4; x < rb.w * 2 / 5; x++) { const Px p = rb.get(x, y); s.r += p.r; s.g += p.g; s.b += p.b; s.a += p.a; k++; } s.r /= k; s.g /= k; s.b /= k; s.a /= k; return s; };
     int a = top + clean, b = bottom - clean; const auto flat = [&](int y) { float lo = 9, hi = 0; for (int x = 4; x < rb.w * 2 / 5; x++) { const float l = Light(rb.get(x, y)); lo = min(lo, l); hi = max(hi, l); } return hi - lo < .12f; };
@@ -101,19 +103,27 @@ static bool Melt(const Font& f, Metal& m) {
     for (int y = 0; y < rb.h; y++) if (y <= a || y >= b) m.line[y] = mean(y); const Px pa = m.line[a], pb = m.line[b];
     for (int y = a + 1; y < b; y++) { const float t = (float)(y - a) / (b - a); Px& p = m.line[y]; p.r = pa.r + (pb.r - pa.r) * t; p.g = pa.g + (pb.g - pa.g) * t; p.b = pa.b + (pb.b - pa.b) * t; p.a = 1; }
     m.unit = n / 28.f;                                   // the plate is 28 high in the big font
+    const int grow = (int)(2.2f * m.unit + .5f); m.top = max(0, top - grow); m.bottom = min(rb.h - 1, bottom + grow); const std::vector<Px> was = m.line;
+    for (int y = 0; y < rb.h; y++) { m.line[y] = was[max(top, min(bottom, top + (int)((y - m.top + .5f) * n / (m.bottom - m.top + 1))))]; m.line[y].a = 1; }
     // The yellow of its arrows, from the stick's sign: what is far more yellow than blue.
     Pic st; m.yellow.r = .97f; m.yellow.g = .97f; m.yellow.b = .47f; m.yellow.a = 1; if (f.Cut(0x2471, st)) { Px s; float k = 0; for (const Px& p : st.p) if (p.a > .9f && p.r > .85f && p.g > .85f && p.b < p.r * .7f) { s.r += p.r; s.g += p.g; s.b += p.b; k++; } if (k > 8) { m.yellow.r = s.r / k; m.yellow.g = s.g / k; m.yellow.b = s.b / k; } }
     return true;
 }
+static float Box(float x, float y, float x0, float y0, float x1, float y1, float r) { const float dx = max(max(x0 + r - x, x - x1 + r), 0.f), dy = max(max(y0 + r - y, y - y1 + r), 0.f); return dx > 0 || dy > 0 ? r - sqrtf(dx * dx + dy * dy) : min(min(x - x0, x1 - x), min(y - y0, y1 - y)); }
+// A dot of a key or a mouse that is `in` within its outline: the edge of light metal, a dark line inside it, the dark face.
+static Px Iron(const Metal& m, int y, float in, bool lit) {
+    const Px& metal = m.line[max(m.top, min(m.bottom, y))]; const float u = m.unit, rim = max(1.15f, 1.7f * u), line = max(.7f, .9f * u); const float t = (float)(y - m.top) / max(1, m.bottom - m.top); Px c; c.a = 1;
+    const float k = in < rim ? (lit ? .98f : .72f) : in < rim + line ? .05f : .235f - .10f * t; c.r = min(1.f, metal.r * k); c.g = min(1.f, metal.g * k * .985f); c.b = min(1.f, metal.b * k * .94f); return c;
+}
+static void Mix(Px& d, const Px& c) { const float A = d.a + c.a / 16; if (A > 0) { const float t = c.a / 16 / A; d.r += (c.r - d.r) * t; d.g += (c.g - d.g) * t; d.b += (c.b - d.b) * t; } d.a = A; }
 static Pic Plate(const Metal& m, int w) {
-    Pic p(w, m.h);
-    for (int y = 0; y < m.h; y++) for (int x = 0; x < w; x++) { const int e = min(x, w - 1 - x); Px c = e == 0 ? m.edge[y] : e == 1 ? m.side[y] : m.line[y]; if (x == w - 2) { c.r *= .8f; c.g *= .8f; c.b *= .8f; } p.at(x, y) = c; }
-    for (int cy = 0; cy < 2; cy++) for (int cx = 0; cx < 2; cx++) { const int y = cy ? m.bottom : m.top; p.at(cx ? w - 1 : 0, y).a *= .3f; if (m.unit > .8f) p.at(cx ? w - 2 : 1, y).a *= .75f; }      // corners a little round
+    Pic p(w, m.h); const float y0 = (float)m.top, y1 = (float)m.bottom + 1;
+    for (int y = 0; y < m.h; y++) for (int x = 0; x < w; x++) for (int k = 0; k < 16; k++) { const float a = x + (k % 4 + .5f) / 4, b = y + (k / 4 + .5f) / 4, in = Box(a, b, 0, y0, (float)w, y1, 3.6f * m.unit); if (in > 0) Mix(p.at(x, y), Iron(m, y, in, a - 0 < w - a ? a < w * .5f && b - y0 < y1 - b + 2 : b - y0 < y1 - b && w - a > b - y0)); }
     return p;
 }
 
 // ---- drawing on it -------------------------------------------------------------------------
-// `inside` says how far a point is within a shape, in dots. White or yellow with the dark edge the signs' letters have.
+// `inside` says how far a point is within a shape, in dots. Yellow with the dark edge the signs' letters have.
 template <class F> static void Shape(Pic& p, const Px& color, float rim, F inside) {
     for (int pass = 0; pass < 2; pass++) { if (!pass && rim <= 0) continue; for (int y = 0; y < p.h; y++) for (int x = 0; x < p.w; x++) { float in = 0; for (int k = 0; k < 16; k++) in += inside(x + (k % 4 + .5f) / 4, y + (k / 4 + .5f) / 4) > (pass ? 0 : -rim) ? 1 / 16.f : 0; if (in <= 0) continue; Px c = pass ? color : Px(); c.a = in * (pass ? color.a : .95f); Over(p.at(x, y), c); } }
 }
@@ -122,30 +132,30 @@ static float Triangle(float x, float y, float cx, float cy, float r, int way) { 
     const float a = (v + r * .6f), b = r * .6f - v; return min(b, (a - fabsf(u) * 1.15f) * .656f);
 }
 static void Arrows(Pic& p, const Metal& m, int ways) {
-    const float cx = p.w * .5f, cy = (m.top + m.bottom + 1) * .5f, u = m.unit, one = ways & (ways - 1) ? 4.6f * u : 8.f * u, off = ways & (ways - 1) ? 7.6f * u : 0;
+    const float cx = p.w * .5f, cy = (m.top + m.bottom + 1) * .5f, u = m.unit, one = ways & (ways - 1) ? 5.2f * u : 9.4f * u, off = ways & (ways - 1) ? 8.2f * u : 0;
     for (int w = 1; w < 16; w <<= 1) if (ways & w) { const float x = cx + (w == 4 ? -off : w == 8 ? off : 0), y = cy + (w == 1 ? -off : w == 2 ? off : 0); Shape(p, m.yellow, 1.5f * u, [&](float a, float b) { return Triangle(a, b, x, y, one, w); }); }
 }
-static float Box(float x, float y, float x0, float y0, float x1, float y1, float r) { const float dx = max(max(x0 + r - x, x - x1 + r), 0.f), dy = max(max(y0 + r - y, y - y1 + r), 0.f); return dx > 0 || dy > 0 ? r - sqrtf(dx * dx + dy * dy) : min(min(x - x0, x1 - x), min(y - y0, y1 - y)); }
 static Pic Mouse(const Metal& m, int key) {
     const float u = m.unit; const bool moves = key == MOVE, turns = key == WHEEL_UP || key == WHEEL_DOWN; const int w = (int)((moves ? 36 : turns ? 32 : 24) * u + .5f); Pic p(w, m.h); const float scale = moves ? .62f : 1.f, cy = (m.top + m.bottom + 1) * .5f, hh = (m.bottom - m.top + 1) * .5f * scale, hw = 10.2f * u * scale, cx = turns ? hw + 1.2f * u : w * .5f;
     const float x0 = cx - hw, x1 = cx + hw, y0 = cy - hh, y1 = cy + hh, split = y0 + hh * .86f, round = hw * .92f; const auto body = [&](float x, float y) { return Box(x, y, x0, y0, x1, y1, round); };
-    Px dark; dark.r = m.edge[(m.top + m.bottom) / 2].r * .55f; dark.g = m.edge[(m.top + m.bottom) / 2].g * .55f; dark.b = m.edge[(m.top + m.bottom) / 2].b * .55f; const float seam = max(.55f, .75f * u), wx = 1.9f * u * scale, wy0 = y0 + hh * .26f, wy1 = y0 + hh * .74f;
+    const Px& mid = m.line[(m.top + m.bottom) / 2]; Px light; light.r = mid.r * .85f; light.g = mid.g * .84f; light.b = mid.b * .8f; light.a = 1; const float seam = max(.5f, .6f * u), wx = 1.9f * u * scale, wy0 = y0 + hh * .26f, wy1 = y0 + hh * .74f;
     for (int y = 0; y < p.h; y++) for (int x = 0; x < w; x++) for (int k = 0; k < 16; k++) {
-        const float a = x + (k % 4 + .5f) / 4, b = y + (k / 4 + .5f) / 4, in = body(a, b); if (in < -.9f * u) continue; Px c; const float ly = m.top + (b - y0) / (2 * hh) * (m.bottom - m.top + 1); const Px& metal = m.line[max(m.top, min(m.bottom, (int)ly))];
+        const float a = x + (k % 4 + .5f) / 4, b = y + (k / 4 + .5f) / 4, in = body(a, b); if (in <= 0) continue; Px c = Iron(m, (int)(m.top + (b - y0) / (2 * hh) * (m.bottom - m.top + 1)), in, a < cx || b < cy); const float rim = max(1.15f, 1.7f * u);
         const float wheel = Box(a, b, cx - wx, wy0, cx + wx, wy1, wx); const bool button = b < split, left = a < cx;
-        if (in < 0) { c = dark; c.a = .8f; }
-        else if (wheel > 0) { if (key == MIDDLE || turns) { c = m.yellow; } else { c = dark; } c.a = 1; }
-        else if (wheel > -seam * 1.3f || fabsf(b - split) < seam || (button && fabsf(a - cx) < seam)) { c = dark; c.a = 1; }
-        else { c = metal; c.a = 1; if (button && ((key == LEFT && left) || (key == RIGHT && !left))) { const float t = min(1.f, Light(metal) / .74f); c.r = m.yellow.r * t; c.g = m.yellow.g * t; c.b = m.yellow.b * t; } if (in < 1.1f * u) { const float s = a < cx && b < cy ? 1.1f : .82f; c.r = min(1.f, c.r * s); c.g = min(1.f, c.g * s); c.b = min(1.f, c.b * s); } }
-        Px& d = p.at(x, y); const float A = d.a + c.a / 16; if (A > 0) { const float t = c.a / 16 / A; d.r += (c.r - d.r) * t; d.g += (c.g - d.g) * t; d.b += (c.b - d.b) * t; } d.a = A;
+        if (in > rim) {
+            if (wheel > 0) c = key == MIDDLE || turns ? m.yellow : light;
+            else if (wheel < -seam * 1.6f && button && ((key == LEFT && left) || (key == RIGHT && !left)) && fabsf(a - cx) >= seam && split - b >= seam) c = m.yellow;
+            else if (wheel < -seam * 1.6f && (fabsf(b - split) < seam || (button && fabsf(a - cx) < seam))) c = light;
+        }
+        Mix(p.at(x, y), c);
     }
     if (turns) { const int way = key == WHEEL_UP ? 1 : 2; const float ax = x1 + (w - x1) * .5f - .3f * u; Shape(p, m.yellow, 1.3f * u, [&](float a, float b) { return Triangle(a, b, ax, cy, 5.2f * u, way); }); }
     if (moves) for (int way = 1; way < 16; way <<= 1) { const float ox = way == 4 ? -hw - 5.f * u : way == 8 ? hw + 5.f * u : 0, oy = way == 1 ? -hh - 3.6f * u : way == 2 ? hh + 3.6f * u : 0; Shape(p, m.yellow, 1.1f * u, [&](float a, float b) { return Triangle(a, b, cx + ox, cy + oy, 3.6f * u, way); }); }
     return p;
 }
 
-// The font's own letters, smaller. They are thin, made for a dark screen; on metal they
-// get the weight and the dark edge that the letters of the game's signs have.
+// The font's own letters, a little heavier and the color of old ivory: they are thin, and on a
+// key they are smaller than in a line.
 struct Script { const Font& f; int capTop = 0, capBottom = 0; bool ok = false;
     explicit Script(const Font& font) : f(font) { Pic h; if (!f.Cut('H', h)) return; capTop = -1; for (int y = 0; y < h.h; y++) { bool on = false; for (int x = 0; x < h.w; x++) { const Px p = h.get(x, y); on |= p.a > .5f && Light(p) > .5f; } if (on) { if (capTop < 0) capTop = y; capBottom = y + 1; } } ok = capTop >= 0 && capBottom - capTop > 6; }
     static float Ink(const Pic& g, float x, float y) { x -= .5f; y -= .5f; const int ix = (int)floorf(x), iy = (int)floorf(y); const float fx = x - ix, fy = y - iy; const auto v = [&](int a, int b) { const Px p = g.get(a, b); return p.a * min(1.f, Light(p) * 1.15f); }; return (v(ix, iy) * (1 - fx) + v(ix + 1, iy) * fx) * (1 - fy) + (v(ix, iy + 1) * (1 - fx) + v(ix + 1, iy + 1) * fx) * fy; }
@@ -160,17 +170,16 @@ struct Script { const Font& f; int capTop = 0, capBottom = 0; bool ok = false;
     void Write(Pic& p, const Run& r, float x0, float middle, float u) const {
         const float y0 = middle - (capTop + capBottom) * .5f * r.scale, bold = .45f * u; std::vector<float> ink(p.w * p.h);
         for (int y = 0; y < p.h; y++) for (int x = 0; x < p.w; x++) { float s = 0; for (int k = 0; k < 16; k++) { const float a = x + (k % 4 + .5f) / 4, b = y + (k / 4 + .5f) / 4; float best = 0; for (size_t g = 0; g < r.g.size(); g++) for (int o = -1; o < 2; o++) best = max(best, Ink(r.g[g], (a - x0 - r.x[g] + o * bold) / r.scale, (b - y0) / r.scale)); s += min(1.f, max(0.f, (best - .3f) * 2.2f)); } ink[y * p.w + x] = s / 16; }
-        const float rim = max(1.6f * u, 1.45f); for (int y = 0; y < p.h; y++) for (int x = 0; x < p.w; x++) { float d = 0; for (int b = -3; b < 4; b++) for (int a = -3; a < 4; a++) { const int X = x + a, Y = y + b; if (X < 0 || Y < 0 || X >= p.w || Y >= p.h) continue; const float far_ = sqrtf((float)(a * a + b * b)); d = max(d, ink[Y * p.w + X] * max(0.f, min(1.f, rim + .5f - far_))); } if (d > 0 && p.at(x, y).a > 0) { Px c; c.a = min(1.f, d * 1.05f); const float was = p.at(x, y).a; Over(p.at(x, y), c); p.at(x, y).a = max(was, p.at(x, y).a * was); } }
-        for (int y = 0; y < p.h; y++) for (int x = 0; x < p.w; x++) if (ink[y * p.w + x] > 0) { Px c; c.r = c.g = c.b = 1; c.a = ink[y * p.w + x]; Over(p.at(x, y), c); }
+        for (int y = 0; y < p.h; y++) for (int x = 0; x < p.w; x++) if (ink[y * p.w + x] > 0) { Px c; c.r = 1; c.g = .975f; c.b = .90f; c.a = ink[y * p.w + x]; Over(p.at(x, y), c); }
     }
 };
 static bool Draw(const Metal& m, const Script& s, int key, Pic& out) {
     if (IsMouse(key)) { out = Mouse(m, key); return true; }
-    const float u = m.unit, middle = (m.top + m.bottom + 1) * .5f; const int square = (int)(28 * u + .5f);
-    if (const int ways = ArrowOf(key)) { out = Plate(m, ways & (ways - 1) ? (int)(32 * u + .5f) : square); Arrows(out, m, ways); return true; }
+    const float u = m.unit, middle = (m.top + m.bottom + 1) * .5f; const int square = m.bottom - m.top + 1;
+    if (const int ways = ArrowOf(key)) { out = Plate(m, ways & (ways - 1) ? (int)(36 * u + .5f) : square); Arrows(out, m, ways); return true; }
     wchar_t room[8]; const wchar_t* t = Label(key, room); if (!t[0]) return false; const bool one = !t[1];
-    Script::Run r = s.Lay(t, (one ? 16 : 13.5f) * u); if (r.g.empty()) r = s.Lay(L"?", 16 * u); if (r.g.empty()) return false;
-    const int w = max(square, (int)ceilf(r.wide + 9 * u)); out = Plate(m, w); s.Write(out, r, (w - r.wide) * .5f, middle + (one ? 0 : -.3f * u), u); return true;
+    Script::Run r = s.Lay(t, (one ? 20.5f : 17.5f) * u); if (r.g.empty()) r = s.Lay(L"?", 20.5f * u); if (r.g.empty()) return false;
+    const int w = max(square, (int)ceilf(r.wide + 11 * u)); out = Plate(m, w); s.Write(out, r, (w - r.wide) * .5f, middle + (one ? 0 : -.3f * u), u); return true;
 }
 
 // ---- the file ----------------------------------------------------------------------------

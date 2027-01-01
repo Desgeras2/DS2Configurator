@@ -41,7 +41,7 @@ static std::string ModDirectory() {
     return path;
 }
 
-static bool KeyLine(const char* fmt) { return !strncmp(fmt, "head: ", 6) || !strncmp(fmt, "menu: ", 6); }
+static bool KeyLine(const char* fmt) { return !strncmp(fmt, "head: ", 6) || !strncmp(fmt, "hands: ", 7) || !strncmp(fmt, "menu: ", 6); }
 void Log(const char* fmt, ...) {
     if (!g_logReady || !g_log || !(enableLog || firstPersonProbe || KeyLine(fmt))) return;
     EnterCriticalSection(&g_logLock);
@@ -130,6 +130,7 @@ bool  spellMana        = false;
 bool  manaSecond       = true;
 bool  jumpAnytime      = true;
 bool  swimming = true, crouching = true, realJumping = true;
+bool  fpsCounter = false;                        // frames a second, in a corner
 bool  crouchCamera = true;                       // the third-person camera comes down with him
 int   crouchKey        = VK_LCONTROL;
 float followRate      = 0.150f;
@@ -225,7 +226,7 @@ bool  firstPersonLateFix = true;
 float viewmodelFOV = -1.0f;
 float viewmodelRight = 0.0f, viewmodelUp = 0.0f, viewmodelForward = 0.0f;
 float dualWieldSpacing = 0.58f;                 // between the hands, meters
-float weaponTilt = 65.0f;                       // a weapon at rest points at least this far up, degrees
+float weaponTilt = 80.0f;                       // a weapon at rest points at least this far up, degrees
 float dualWieldAngle = 8.0f;                    // each weapon outward, degrees
 // The HUD: its size, how much of its distance to the screen's edges it keeps, and
 // where each element was dragged to (1280 x 720 units from its usual place).
@@ -344,8 +345,8 @@ extern "C" __declspec(dllexport) int DS2Configurator_ShipView(int on, int* wheel
 extern "C" __declspec(dllexport) void DS2Configurator_Swims(int on, float eyes) { FirstPerson::Swims(on != 0, eyes); }
 
 // What the player may do in a custom campaign: 1 swim, 2 crouch, 4 really jump; 8 while a
-// menu of ours has the keyboard; 16 the third-person camera stays up when he crouches. *key is the one he crouches with.
-extern "C" __declspec(dllexport) int DS2Configurator_Moves(int* key) { if (key) *key = crouchKey; return (swimming ? 1 : 0) | (crouching ? 2 : 0) | (realJumping ? 4 : 0) | (MenuTakesKeys() ? 8 : 0) | (crouchCamera ? 0 : 16); }
+// menu of ours has the keyboard; 16 the third-person camera stays up when he crouches; 32 he sees through his own eyes, and his arms stay as they are when he jumps. *key is the one he crouches with.
+extern "C" __declspec(dllexport) int DS2Configurator_Moves(int* key) { if (key) *key = crouchKey; return (swimming ? 1 : 0) | (crouching ? 2 : 0) | (realJumping ? 4 : 0) | (MenuTakesKeys() ? 8 : 0) | (crouchCamera ? 0 : 16) | (firstPersonView ? 32 : 0); }
 // Once a frame while he crouches, how far his head is lower than it was, meters; 0 when he stands.
 extern "C" __declspec(dllexport) void DS2Configurator_Crouches(float lowered) { FirstPerson::Crouches(lowered); }
 
@@ -360,7 +361,7 @@ static const struct { const char* key; float* number; bool* flag; bool flipped; 
     { "First Person Viewmodel FOV", &viewmodelFOV }, { "First Person Hands Right", &viewmodelRight }, { "First Person Hands Up", &viewmodelUp }, { "First Person Hands Forward", &viewmodelForward },
     { "First Person Dual Wield Spacing", &dualWieldSpacing }, { "First Person Dual Wield Angle", &dualWieldAngle }, { "First Person Weapon Angle", &weaponTilt },
     { "Reticle", nullptr, &reticle }, { "Reticle Size", &reticleSize }, { "MP Bar", nullptr, &spellMana }, { "MP Bar Above Stamina", nullptr, &manaSecond }, { "Jump Without Running", nullptr, &jumpAnytime },
-    { "Swimming", nullptr, &swimming }, { "Crouching", nullptr, &crouching }, { "Crouch Lowers Camera", nullptr, &crouchCamera }, { "Real Jumping", nullptr, &realJumping }, { "Crouch Key", nullptr, nullptr, false, &crouchKey }, { "Button Prompts", nullptr, nullptr, false, nullptr, &buttonPrompts },
+    { "Swimming", nullptr, &swimming }, { "Crouching", nullptr, &crouching }, { "Crouch Lowers Camera", nullptr, &crouchCamera }, { "Real Jumping", nullptr, &realJumping }, { "Crouch Key", nullptr, nullptr, false, &crouchKey }, { "Button Prompts", nullptr, nullptr, false, nullptr, &buttonPrompts }, { "FPS Counter", nullptr, &fpsCounter },
     { "HUD Scale", &hudScale }, { "HUD Edge Margin", &hudMargin },
     { "HUD Health X", &hudX[0] }, { "HUD Health Y", &hudY[0] },
     { "HUD Status Effects X", &hudX[1] }, { "HUD Status Effects Y", &hudY[1] },

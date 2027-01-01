@@ -101,14 +101,19 @@ static void Sign(Out& o, wchar_t c, bool world) {
     if (arrows) { o.Key(n == 4 ? Keycaps::ARROWS : b[0].key == LEFT || b[0].key == RIGHT ? Keycaps::ARROWS_ACROSS : Keycaps::ARROWS_UPDOWN); return; }
     for (int i = 0; i < n; i++) if (have[i]) Press(o, b[i]); else if (n == 1) o.Key(Keycaps::UNKNOWN);
 }
+// A sign with a letter F100 + n after it, from DS2Campaigns.dll, is key n on the keyboard, whatever the game has for that button; on a controller it is only the sign.
+static bool IsOwn(wchar_t c) { return c >= 0xF100 && c < 0xF100 + Keycaps::END; }
 static bool Wanted() { return g_fonts && g_binds && (buttonPrompts == KEYBOARD || (buttonPrompts != CONTROLLER && g_keyboard)); }
 static const wchar_t* Write(const wchar_t* t) {
     static thread_local wchar_t room[8][2048]; static thread_local int next = 0; const wchar_t* s = t; while (*s && !IsSign(*s)) s++; if (!*s) return t;
     Out o = { room[next++ & 7], 0, 2048 }; AcquireSRWLockShared(&g_lock);
-    for (s = t; *s;) { const wchar_t* e = s; bool sign = false; while (*e && *e != L'\n') sign |= IsSign(*e++); const bool world = sign && InWorld(s, e); for (; s < e; s++) if (IsSign(*s)) Sign(o, *s, world); else o.Put(*s); if (*e) { o.Put(*e); s = e + 1; } }
+    for (s = t; *s;) { const wchar_t* e = s; bool sign = false; while (*e && *e != L'\n') sign |= IsSign(*e++); const bool world = sign && InWorld(s, e); for (; s < e; s++) if (IsSign(*s)) { if (IsOwn(s[1])) o.Key(*++s - 0xF100); else Sign(o, *s, world); } else o.Put(*s); if (*e) { o.Put(*e); s = e + 1; } }
     ReleaseSRWLockShared(&g_lock); if (o.n >= o.room) return t; o.p[o.n] = 0; InterlockedIncrement(&g_swapped); return o.p;
 }
-static const wchar_t* Swap(const wchar_t* t) { if (!t || !Wanted()) return t; __try { return Write(t); } __except (EXCEPTION_EXECUTE_HANDLER) { return t; } }
+static const wchar_t* Bare(const wchar_t* t) {
+    static thread_local wchar_t room[8][512]; static thread_local int next = 0; const wchar_t* s = t; while (*s && !IsOwn(*s)) s++; if (!*s) return t; wchar_t* const to = room[next++ & 7]; int n = 0; for (s = t; *s && n < 511; s++) if (!IsOwn(*s)) to[n++] = *s; to[n] = 0; return to;
+}
+static const wchar_t* Swap(const wchar_t* t) { if (!t) return t; if (!Wanted()) { __try { return Bare(t); } __except (EXCEPTION_EXECUTE_HANDLER) { return t; } } __try { return Write(t); } __except (EXCEPTION_EXECUTE_HANDLER) { return t; } }
 static void* Draw(void* w, void* box, const wchar_t* t) { return ((void* (*)(void*, void*, const wchar_t*))(g_exe + RVA_DRAW))(w, box, Swap(t)); }
 static void* Box(void* w, void* out, const wchar_t* t, float size, float scale) { return ((void* (*)(void*, void*, const wchar_t*, float, float))(g_exe + RVA_BOX))(w, out, Swap(t), size, scale); }
 static void* Width(void* w, void* out, const wchar_t* t) { return ((void* (*)(void*, void*, const wchar_t*))(g_exe + RVA_WIDTH))(w, out, Swap(t)); }
